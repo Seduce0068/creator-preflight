@@ -7,8 +7,9 @@ use crate::image_inspect::{
 };
 use crate::okf::{ProjectManifest, RightsRecord};
 use crate::safety::{atomic_write_new, is_symlink, same_file_identity};
+use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub struct ExportResult {
     pub output_path: PathBuf,
@@ -42,31 +43,9 @@ pub fn export_public(
         .parent()
         .ok_or_else(|| (2, "cannot resolve input parent directory".to_string()))?;
 
-    // Check existing out_dir before creating anything.
-    if is_symlink(out_dir) {
-        return Err((
-            2,
-            format!(
-                "Copy-on-Write violation: --out-dir '{}' is a symlink",
-                out_dir.display()
-            ),
-        ));
-    }
-    if out_dir.exists() {
-        let canon_out_dir = fs::canonicalize(out_dir).map_err(|e| {
-            (
-                2,
-                format!("failed to resolve out_dir '{}': {e}", out_dir.display()),
-            )
-        })?;
-        if canon_out_dir == input_parent || canon_out_dir.starts_with(input_parent) {
-            return Err((
-                2,
-                "Copy-on-Write violation: --out-dir must not equal or reside inside input directory"
-                    .to_string(),
-            ));
-        }
-    }
+    // Validate out_dir (including nonexistent descendants and symlinked ancestor prefixes)
+    // BEFORE creating any directory so rejected CoW calls never mutate the filesystem.
+    validate_out_dir_before_create(out_dir, input_parent)?;
 
     let raw = fs::read(input).map_err(|e| {
         (
@@ -129,6 +108,80 @@ pub fn export_public(
     })
 }
 
+/// Resolves `out_dir` (even when it or intermediate parents do not yet exist) without mutating
+/// the filesystem, rejecting symlinked prefixes and any target equal to or inside `input_parent`.
+fn validate_out_dir_before_create(
+    out_dir: &Path,
+    input_parent: &Path,
+) -> Result<(), (i32, String)> {
+    let abs_out = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| (2, format!("failed to determine current directory: {e}")))?
+            .join(out_dir)
+    };
+
+    // Walk prefixes from root downward; reject any existing symlink along the path.
+    let mut prefix = PathBuf::new();
+    for comp in abs_out.components() {
+        prefix.push(comp);
+        if is_symlink(&prefix) {
+            return Err((
+                2,
+                format!(
+                    "Copy-on-Write violation: path component '{}' of --out-dir is a symlink",
+                    prefix.display()
+                ),
+            ));
+        }
+    }
+
+    // Find nearest existing ancestor and normalize remaining tail lexically on top of its canonical path.
+    let mut existing = abs_out.as_path();
+    let mut tail_rev: Vec<Component<'_>> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail_rev.push(Component::Normal(name));
+            match existing.parent() {
+                Some(p) => existing = p,
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut resolved = fs::canonicalize(existing).map_err(|e| {
+        (
+            2,
+            format!(
+                "failed to resolve ancestor '{}' of --out-dir: {e}",
+                existing.display()
+            ),
+        )
+    })?;
+    for comp in tail_rev.into_iter().rev() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => resolved.push(seg),
+            _ => {}
+        }
+    }
+
+    if resolved == input_parent || resolved.starts_with(input_parent) {
+        return Err((
+            2,
+            "Copy-on-Write violation: --out-dir must not equal or reside inside input directory"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn strip_png_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("invalid PNG signature".to_string());
@@ -158,7 +211,6 @@ fn strip_png_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
         pos += total;
         if chunk_type == b"IEND" {
             if pos < data.len() {
-                // Discard any trailing bytes appended after IEND.
                 removed += 1;
             }
             break;
@@ -195,7 +247,6 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
             out.extend_from_slice(&[0xFF, 0xD9]);
             seen_eoi = true;
             if pos < data.len() {
-                // Discard any trailing bytes (e.g. appended EXIF/XMP) after EOI.
                 removed += 1;
             }
             break;
@@ -212,6 +263,7 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
             return Err("invalid JPEG segment length during strip".to_string());
         }
         let seg_end = pos + seg_len;
+        let payload = &data[pos + 2..seg_end];
 
         if marker == 0xDA {
             let next_marker = scan_jpeg_entropy_to_marker(data, seg_end)?;
@@ -220,7 +272,23 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
             continue;
         }
 
-        if is_jpeg_metadata_marker(marker) {
+        if marker == 0xE0 {
+            if payload.len() >= 14 && &payload[..5] == b"JFIF\0" {
+                if payload.len() > 14 || payload[12] != 0 || payload[13] != 0 {
+                    // Preserve JFIF DPI/version header while stripping embedded thumbnail bytes.
+                    out.extend_from_slice(&[0xFF, 0xE0]);
+                    out.extend_from_slice(&16u16.to_be_bytes());
+                    out.extend_from_slice(&payload[..12]);
+                    out.extend_from_slice(&[0, 0]);
+                    removed += 1;
+                } else {
+                    out.extend_from_slice(&data[marker_start..seg_end]);
+                }
+            } else {
+                // Non-JFIF APP0 (e.g. JFXX thumbnail extension) is stripped.
+                removed += 1;
+            }
+        } else if is_jpeg_metadata_marker(marker) {
             removed += 1;
         } else {
             out.extend_from_slice(&data[marker_start..seg_end]);

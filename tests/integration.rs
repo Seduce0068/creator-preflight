@@ -1,14 +1,15 @@
 use creator_preflight::checks::run_preflight_checks;
 use creator_preflight::embargo::verify_embargo;
 use creator_preflight::export::export_public;
-use creator_preflight::image_inspect::{crc32_ieee, inspect_file};
-use creator_preflight::okf::{parse_project, parse_rights, parse_whitelist};
+use creator_preflight::image_inspect::{crc32_ieee, inspect_bytes, inspect_file};
+use creator_preflight::okf::{parse_project, parse_rights, parse_whitelist, RightsRecord};
 use creator_preflight::provenance::{record_provenance, ProvenanceInput};
 use creator_preflight::sha256::sha256_file_hex;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -88,6 +89,7 @@ fn build_synthetic_jpeg(
     height: u16,
     dpi: u16,
     with_exif: bool,
+    with_app0_thumb: bool,
     with_sos_scan: bool,
     trailing_after_eoi: Option<&[u8]>,
 ) -> Vec<u8> {
@@ -98,7 +100,11 @@ fn build_synthetic_jpeg(
     jfif.extend_from_slice(&[1, 1, 1]); // v1.1, units=inch
     jfif.extend_from_slice(&dpi.to_be_bytes());
     jfif.extend_from_slice(&dpi.to_be_bytes());
-    jfif.extend_from_slice(&[0, 0]);
+    if with_app0_thumb {
+        jfif.extend_from_slice(&[1, 1, 0xAA, 0xBB, 0xCC]); // 1x1 RGB thumbnail
+    } else {
+        jfif.extend_from_slice(&[0, 0]);
+    }
     out.extend_from_slice(&[0xFF, 0xE0]);
     out.extend_from_slice(&((jfif.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&jfif);
@@ -120,7 +126,6 @@ fn build_synthetic_jpeg(
     out.extend_from_slice(&sof);
 
     if with_sos_scan {
-        // Minimal SOS header + byte-stuffed entropy data (0xFF 0x00)
         let sos_header = [1u8, 1, 0, 0, 63, 0];
         out.extend_from_slice(&[0xFF, 0xDA]);
         out.extend_from_slice(&((sos_header.len() + 2) as u16).to_be_bytes());
@@ -136,8 +141,15 @@ fn build_synthetic_jpeg(
     out
 }
 
-fn build_synthetic_psd(width: u32, height: u32, channels: u16, mode: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(26);
+fn build_synthetic_psd(
+    width: u32,
+    height: u32,
+    channels: u16,
+    mode: u16,
+    dpi: Option<u32>,
+    include_xmp_8bim: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
     out.extend_from_slice(b"8BPS");
     out.extend_from_slice(&1u16.to_be_bytes()); // version 1
     out.extend_from_slice(&[0u8; 6]);
@@ -146,6 +158,39 @@ fn build_synthetic_psd(width: u32, height: u32, channels: u16, mode: u16) -> Vec
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&8u16.to_be_bytes()); // depth
     out.extend_from_slice(&mode.to_be_bytes());
+
+    // Color Mode Data section (empty)
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    // Image Resources section (8BIM)
+    let mut res = Vec::new();
+    if let Some(d) = dpi {
+        res.extend_from_slice(b"8BIM");
+        res.extend_from_slice(&0x03EDu16.to_be_bytes()); // ResolutionInfo
+        res.extend_from_slice(&[0, 0]); // empty Pascal string padded to 2 bytes
+        let mut info = Vec::new();
+        info.extend_from_slice(&(d << 16).to_be_bytes()); // hRes 16.16 fixed
+        info.extend_from_slice(&1u16.to_be_bytes()); // hResUnit = px/inch
+        info.extend_from_slice(&1u16.to_be_bytes()); // widthUnit
+        info.extend_from_slice(&(d << 16).to_be_bytes()); // vRes
+        info.extend_from_slice(&1u16.to_be_bytes()); // vResUnit
+        info.extend_from_slice(&1u16.to_be_bytes()); // heightUnit
+        res.extend_from_slice(&(info.len() as u32).to_be_bytes());
+        res.extend_from_slice(&info);
+    }
+    if include_xmp_8bim {
+        res.extend_from_slice(b"8BIM");
+        res.extend_from_slice(&0x0424u16.to_be_bytes()); // XMP block
+        res.extend_from_slice(&[0, 0]);
+        let payload = b"<x:xmpmeta/>";
+        res.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        res.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            res.push(0);
+        }
+    }
+    out.extend_from_slice(&(res.len() as u32).to_be_bytes());
+    out.extend_from_slice(&res);
     out
 }
 
@@ -169,6 +214,49 @@ fn preflight_check_pass_and_fail_cases() {
         run_preflight_checks(&project, &good_png, None, Some(&rights), Some(&whitelist)).unwrap();
     assert!(report.passed, "expected pass, got: {:?}", report.items);
 
+    // Passing PSD with 8BIM 350 DPI and no metadata blocks
+    let good_psd = dir.join("clienta_kv_v1.psd");
+    fs::write(
+        &good_psd,
+        build_synthetic_psd(3840, 2160, 3, 3, Some(350), false),
+    )
+    .unwrap();
+    let psd_report =
+        run_preflight_checks(&project, &good_psd, None, Some(&rights), Some(&whitelist)).unwrap();
+    assert!(
+        psd_report.passed,
+        "expected PSD with 8BIM 350 DPI to pass, got: {:?}",
+        psd_report.items
+    );
+
+    // PSD with 8BIM XMP block (without literal paths) must be flagged
+    let xmp_psd = dir.join("clienta_kv_xmp.psd");
+    fs::write(
+        &xmp_psd,
+        build_synthetic_psd(3840, 2160, 3, 3, Some(350), true),
+    )
+    .unwrap();
+    let xmp_info = inspect_file(&xmp_psd).unwrap();
+    assert_eq!(xmp_info.dpi, Some(350));
+    assert!(xmp_info
+        .metadata_findings
+        .iter()
+        .any(|f| f.contains("0x0424")));
+
+    // Duplicate PNG IHDR and duplicate JPEG SOF0 must be rejected
+    let mut dup_png = Vec::new();
+    dup_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let ihdr_payload = [0, 0, 0, 10, 0, 0, 0, 10, 8, 2, 0, 0, 0];
+    dup_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr_payload));
+    dup_png.extend_from_slice(&png_chunk(b"IHDR", &ihdr_payload));
+    dup_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(inspect_bytes(&dup_png).is_err());
+
+    let mut dup_jpg = build_synthetic_jpeg(100, 100, 72, false, false, false, None);
+    dup_jpg.truncate(dup_jpg.len() - 2); // strip EOI
+    dup_jpg.extend_from_slice(&[0xFF, 0xC0, 0, 8, 8, 0, 50, 0, 50, 3, 0xFF, 0xD9]);
+    assert!(inspect_bytes(&dup_jpg).is_err());
+
     // Failing PNG (wrong dimensions + sensitive tEXt + tIME + unregistered asset + embed denied)
     let bad_png = dir.join("wrong_name.png");
     fs::write(
@@ -190,6 +278,8 @@ fn preflight_check_pass_and_fail_cases() {
         r#"type: RightsRecord
 work_id: "work-2026-001"
 project_id: "2026-001-client-a"
+portfolio_allowed: true
+embargo_until: "none"
 third_party_assets: ["font-source-han-sans", "evil-unregistered-font"]
 "#,
     )
@@ -220,19 +310,19 @@ third_party_assets: ["font-source-han-sans", "evil-unregistered-font"]
     assert!(failed_names.contains(&"metadata_hygiene"));
     assert!(failed_names.contains(&"third_party_assets"));
 
-    // Mismatched rights.project_id must fail check
-    let mut mismatch_rights = rights.clone();
-    mismatch_rights.project_id = "other-project".to_string();
-    let mismatch_report = run_preflight_checks(
+    // Empty or mismatched rights.project_id must fail rights_project_link
+    let mut empty_pid_rights = rights.clone();
+    empty_pid_rights.project_id.clear();
+    let empty_pid_report = run_preflight_checks(
         &project,
         &good_png,
         None,
-        Some(&mismatch_rights),
+        Some(&empty_pid_rights),
         Some(&whitelist),
     )
     .unwrap();
-    assert!(!mismatch_report.passed);
-    assert!(mismatch_report
+    assert!(!empty_pid_report.passed);
+    assert!(empty_pid_report
         .items
         .iter()
         .any(|i| i.name == "rights_project_link" && !i.passed));
@@ -254,7 +344,7 @@ third_party_assets: ["font-source-han-sans", "evil-unregistered-font"]
     assert!(!crc_report.passed);
 
     // PSD with metadata beyond 64 KiB must be detected
-    let mut big_psd = build_synthetic_psd(3840, 2160, 3, 3);
+    let mut big_psd = build_synthetic_psd(3840, 2160, 3, 3, Some(350), false);
     big_psd.extend_from_slice(&vec![0u8; 70_000]);
     big_psd.extend_from_slice(b"http://ns.adobe.com/xap/1.0/");
     let big_psd_path = dir.join("clienta_kv_big.psd");
@@ -270,12 +360,26 @@ fn embargo_gate_enforces_visibility_rights_and_fail_closed() {
     let mut project = parse_project(include_str!("../templates/project.okf.yaml")).unwrap();
     let mut rights = parse_rights(include_str!("../templates/rights.okf.yaml")).unwrap();
 
+    // Minimal rights record missing project_id/portfolio_allowed/embargo_until must fail-closed
+    assert!(parse_rights("type: RightsRecord\nwork_id: w1\n").is_err());
+    let incomplete_rights = RightsRecord {
+        work_id: "w1".to_string(),
+        ..Default::default()
+    };
+
     // Default template is nda_private
     let v1 = verify_embargo(&project, Some(&rights), Some("2028-01-01T00:00:00+09:00")).unwrap();
     assert!(!v1.allowed);
 
     // Switch to public, before embargo (including fractional-second precision)
     project.visibility = "public".to_string();
+    assert!(verify_embargo(
+        &project,
+        Some(&incomplete_rights),
+        Some("2028-01-01T00:00:00+09:00")
+    )
+    .is_err());
+
     let v2 = verify_embargo(
         &project,
         Some(&rights),
@@ -331,7 +435,11 @@ fn provenance_records_milestones_and_enforces_cow_and_schema() {
     let dir = temp_dir("provenance");
     let project = parse_project(include_str!("../templates/project.okf.yaml")).unwrap();
     let master = dir.join("kv_v1.psd");
-    fs::write(&master, build_synthetic_psd(3840, 2160, 4, 4)).unwrap();
+    fs::write(
+        &master,
+        build_synthetic_psd(3840, 2160, 4, 4, Some(350), false),
+    )
+    .unwrap();
     let before_sha = sha256_file_hex(&master).unwrap();
 
     // CoW: --out pointing to master must be rejected
@@ -347,9 +455,13 @@ fn provenance_records_milestones_and_enforces_cow_and_schema() {
     assert!(overwrite_master.is_err());
     assert_eq!(sha256_file_hex(&master).unwrap(), before_sha);
 
-    // Schema guard: existing non-provenance file containing ']' must be rejected
-    let bogus = dir.join("not_provenance.txt");
-    fs::write(&bogus, "hello [world]").unwrap();
+    // Strict JSON schema guard: schema_version 10 and extra array keys must be rejected
+    let bad_ver = dir.join("bad_ver.json");
+    fs::write(
+        &bad_ver,
+        r#"{"schema_version": 10, "project_id": "2026-001-client-a", "milestones": []}"#,
+    )
+    .unwrap();
     assert!(record_provenance(&ProvenanceInput {
         project: &project,
         tag: "bad",
@@ -357,7 +469,24 @@ fn provenance_records_milestones_and_enforces_cow_and_schema() {
         timelapse_path: None,
         tool_label: None,
         recorded_at_override: Some("2026-12-30T01:02:00+09:00"),
-        out_path: &bogus,
+        out_path: &bad_ver,
+    })
+    .is_err());
+
+    let extra_arr = dir.join("extra_arr.json");
+    fs::write(
+        &extra_arr,
+        r#"{"schema_version": 1, "project_id": "2026-001-client-a", "milestones": [], "other": []}"#,
+    )
+    .unwrap();
+    assert!(record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "bad",
+        master_path: &master,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T01:02:00+09:00"),
+        out_path: &extra_arr,
     })
     .is_err());
 
@@ -378,44 +507,45 @@ fn provenance_records_milestones_and_enforces_cow_and_schema() {
         assert_eq!(sha256_file_hex(&master).unwrap(), before_sha);
     }
 
+    // Concurrent multi-thread provenance recording must not lose updates
     let prov_path = dir.join("provenance.json");
-    let sha1 = record_provenance(&ProvenanceInput {
-        project: &project,
-        tag: "v1-rough",
-        master_path: &master,
-        timelapse_path: None,
-        tool_label: Some("openIllustration"),
-        recorded_at_override: Some("2026-12-30T01:02:00+09:00"),
-        out_path: &prov_path,
-    })
-    .unwrap();
-    assert_eq!(sha1, before_sha);
-
-    let _ = record_provenance(&ProvenanceInput {
-        project: &project,
-        tag: "v2-final",
-        master_path: &master,
-        timelapse_path: None,
-        tool_label: None,
-        recorded_at_override: Some("2026-12-30T02:00:00+09:00"),
-        out_path: &prov_path,
-    })
-    .unwrap();
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let proj = project.clone();
+        let m = master.clone();
+        let p = prov_path.clone();
+        handles.push(thread::spawn(move || {
+            let tag = format!("v{idx}-step");
+            record_provenance(&ProvenanceInput {
+                project: &proj,
+                tag: &tag,
+                master_path: &m,
+                timelapse_path: None,
+                tool_label: Some("openIllustration"),
+                recorded_at_override: Some("2026-12-30T01:02:00+09:00"),
+                out_path: &p,
+            })
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
 
     // Master file must remain byte-for-byte unchanged
     assert_eq!(sha256_file_hex(&master).unwrap(), before_sha);
 
     let content = fs::read_to_string(&prov_path).unwrap();
-    assert!(content.contains("\"v1-rough\""));
-    assert!(content.contains("\"v2-final\""));
-    // Must store basename only, not absolute local directory path
+    for idx in 0..4 {
+        assert!(content.contains(&format!("\"v{idx}-step\"")));
+    }
     assert!(content.contains("\"master_file\": \"kv_v1.psd\""));
     assert!(!content.contains(&dir.display().to_string()));
 
-    // Verify PSD inspection detects CMYK
     let psd_info = inspect_file(&master).unwrap();
     assert_eq!(psd_info.color_mode, "CMYK");
     assert_eq!(psd_info.width_px, 3840);
+    assert_eq!(psd_info.dpi, Some(350));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -454,8 +584,9 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
         Some("2028-01-01T00:00:00+09:00"),
     );
     assert_eq!(denied.err().unwrap().0, 1);
+    assert!(!public_dir.exists());
 
-    // 2. Copy-on-Write violation if out_dir == masters_dir or descendant of masters_dir
+    // 2. Copy-on-Write violation if out_dir == masters_dir or nonexistent descendant of masters_dir
     project.visibility = "public".to_string();
     let cow = export_public(
         &project,
@@ -466,7 +597,7 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
     );
     assert_eq!(cow.err().unwrap().0, 2);
 
-    let nested_out = masters_dir.join("nested_public");
+    let nested_out = masters_dir.join("nested_public").join("deep");
     let cow_nested = export_public(
         &project,
         None,
@@ -475,8 +606,10 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
         Some("2028-01-01T00:00:00+09:00"),
     );
     assert_eq!(cow_nested.err().unwrap().0, 2);
+    // Crucial CoW invariant: rejected export must NOT create any directory inside masters_dir
+    assert!(!masters_dir.join("nested_public").exists());
 
-    // 2b. Symlink CoW attack: symlink at out_dir/<file_name> pointing back to master
+    // 2b. Symlink CoW attacks: symlinked destination AND symlinked parent dir
     #[cfg(unix)]
     {
         let attack_dir = dir.join("attack_out");
@@ -492,6 +625,19 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
         );
         assert_eq!(sym_err.err().unwrap().0, 2);
         assert_eq!(sha256_file_hex(&input_png).unwrap(), input_sha);
+
+        let sym_parent = dir.join("sym_to_masters");
+        std::os::unix::fs::symlink(&masters_dir, &sym_parent).unwrap();
+        let sym_nested = sym_parent.join("created_via_link");
+        let sym_parent_err = export_public(
+            &project,
+            None,
+            &input_png,
+            &sym_nested,
+            Some("2028-01-01T00:00:00+09:00"),
+        );
+        assert_eq!(sym_parent_err.err().unwrap().0, 2);
+        assert!(!masters_dir.join("created_via_link").exists());
     }
 
     // 3. Allowed after embargo -> tEXt, tIME, and post-IEND trailing bytes stripped; master untouched
@@ -521,15 +667,23 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
     assert_eq!(exported_info.width_px, 3840);
     assert!(exported_info.has_alpha);
 
-    // 4. JPEG with SOS entropy stream + APP1 EXIF + post-EOI trailing EXIF
+    // 4. JPEG with APP0 JFIF thumbnail + APP1 EXIF + SOS entropy + post-EOI trailing EXIF
     let input_jpg = masters_dir.join("preview.jpg");
     fs::write(
         &input_jpg,
-        build_synthetic_jpeg(1600, 900, 300, true, true, Some(b"Exif\0\0POST_EOI_LEAK")),
+        build_synthetic_jpeg(
+            1600,
+            900,
+            300,
+            true,
+            true,
+            true,
+            Some(b"Exif\0\0POST_EOI_LEAK"),
+        ),
     )
     .unwrap();
     let jpg_before = inspect_file(&input_jpg).unwrap();
-    assert!(jpg_before.metadata_findings.len() >= 2);
+    assert!(jpg_before.metadata_findings.len() >= 3);
 
     let jpg_ok = export_public(
         &project,
@@ -539,9 +693,13 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
         Some("2028-01-01T00:00:00+09:00"),
     )
     .unwrap();
-    assert_eq!(jpg_ok.removed_chunks, 2);
+    assert_eq!(jpg_ok.removed_chunks, 3);
     let jpg_after = inspect_file(&jpg_ok.output_path).unwrap();
-    assert!(jpg_after.metadata_findings.is_empty());
+    assert!(
+        jpg_after.metadata_findings.is_empty(),
+        "expected clean exported JPEG, got: {:?}",
+        jpg_after.metadata_findings
+    );
     assert_eq!(jpg_after.dpi, Some(300));
     let exported_jpg_bytes = fs::read(&jpg_ok.output_path).unwrap();
     assert!(!exported_jpg_bytes

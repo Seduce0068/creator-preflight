@@ -59,15 +59,21 @@ pub fn verify_embargo(
         });
     }
 
-    // If rights record is provided, enforce project_id match, portfolio_allowed, and rights embargo_until.
+    // Fail-closed enforcement for RightsRecord: project_id, portfolio_allowed, and embargo_until are all required.
     if let Some(r) = rights {
-        if !r.project_id.is_empty() && r.project_id != project.project_id {
+        if r.project_id.is_empty() {
+            return Err("rights record missing required 'project_id' (fail-closed)".to_string());
+        }
+        if r.project_id != project.project_id {
             return Err(format!(
                 "rights.project_id '{}' does not match project.project_id '{}'",
                 r.project_id, project.project_id
             ));
         }
-        if r.portfolio_allowed == Some(false) {
+        let portfolio_allowed = r.portfolio_allowed.ok_or_else(|| {
+            "rights record missing required 'portfolio_allowed' (fail-closed)".to_string()
+        })?;
+        if !portfolio_allowed {
             return Ok(EmbargoVerdict {
                 allowed: false,
                 project_id: project.project_id.clone(),
@@ -80,17 +86,19 @@ pub fn verify_embargo(
                 reason: "rights record sets portfolio_allowed=false".to_string(),
             });
         }
-        if let Some(rights_embargo) = r.embargo_until.as_deref() {
-            if let Some(deny_reason) = eval_embargo_value("rights", rights_embargo, now_ts)? {
-                return Ok(EmbargoVerdict {
-                    allowed: false,
-                    project_id: project.project_id.clone(),
-                    visibility: project.visibility.clone(),
-                    embargo_until: Some(rights_embargo.to_string()),
-                    checked_at,
-                    reason: deny_reason,
-                });
-            }
+        let rights_embargo = r.embargo_until.as_deref().ok_or_else(|| {
+            "rights record missing required 'embargo_until' (fail-closed; set RFC 3339 timestamp, 'tbd', or 'none')"
+                .to_string()
+        })?;
+        if let Some(deny_reason) = eval_embargo_value("rights", rights_embargo, now_ts)? {
+            return Ok(EmbargoVerdict {
+                allowed: false,
+                project_id: project.project_id.clone(),
+                visibility: project.visibility.clone(),
+                embargo_until: Some(rights_embargo.to_string()),
+                checked_at,
+                reason: deny_reason,
+            });
         }
     }
 

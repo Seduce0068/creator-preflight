@@ -8,7 +8,20 @@ use std::path::PathBuf;
 use std::process;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(bad) => {
+                eprintln!(
+                    "error: invalid non-UTF-8 CLI argument '{}'",
+                    bad.to_string_lossy()
+                );
+                process::exit(2);
+            }
+        }
+    }
+
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
         process::exit(0);

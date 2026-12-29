@@ -1,12 +1,15 @@
-//! Immutable provenance recorder with CoW identity guard, schema validation, and atomic rename.
+//! Immutable provenance recorder with CoW guard, lockfile concurrency guard, strict JSON schema parser, and atomic rename.
 
 use crate::checks::json_escape;
 use crate::okf::ProjectManifest;
 use crate::rfc3339::{now_rfc3339_utc_offset, parse_rfc3339};
 use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
-use std::fs;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 pub struct ProvenanceInput<'a> {
     pub project: &'a ProjectManifest,
@@ -16,6 +19,67 @@ pub struct ProvenanceInput<'a> {
     pub tool_label: Option<&'a str>,
     pub recorded_at_override: Option<&'a str>,
     pub out_path: &'a Path,
+}
+
+#[derive(Debug, Clone)]
+struct Milestone {
+    tag: String,
+    recorded_at: String,
+    master_file: String,
+    master_sha256: String,
+    timelapse_file: Option<String>,
+    timelapse_sha256: Option<String>,
+    tool: Option<String>,
+}
+
+struct FileLock {
+    path: PathBuf,
+}
+
+impl FileLock {
+    fn acquire(target: &Path) -> Result<Self, String> {
+        let mut lock_os = target.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to prepare directory for lock '{}': {e}",
+                        lock_path.display()
+                    )
+                })?;
+            }
+        }
+        for _ in 0..200 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(Self { path: lock_path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to acquire provenance lock '{}': {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "timed out waiting for provenance lock '{}'",
+            lock_path.display()
+        ))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> {
@@ -60,40 +124,41 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
     })?;
 
     let master_name = safe_display_name(input.master_path);
-    let timelapse_entry = match input.timelapse_path {
+    let (timelapse_file, timelapse_sha256) = match input.timelapse_path {
         Some(tp) => {
             let sha = sha256_file_hex(tp)
                 .map_err(|e| format!("failed to hash timelapse file '{}': {e}", tp.display()))?;
-            Some((safe_display_name(tp), sha))
+            (Some(safe_display_name(tp)), Some(sha))
         }
-        None => None,
+        None => (None, None),
     };
 
-    let entry_json = build_entry_json(
-        input.tag,
-        &recorded_at,
-        &master_name,
-        &master_sha,
-        timelapse_entry.as_ref(),
-        input.tool_label,
-    );
+    let new_milestone = Milestone {
+        tag: input.tag.to_string(),
+        recorded_at,
+        master_file: master_name,
+        master_sha256: master_sha.clone(),
+        timelapse_file,
+        timelapse_sha256,
+        tool: input.tool_label.map(ToString::to_string),
+    };
 
-    let final_json = if input.out_path.exists() {
+    let _lock = FileLock::acquire(input.out_path)?;
+
+    let mut milestones = if input.out_path.exists() {
         let existing = fs::read_to_string(input.out_path).map_err(|e| {
             format!(
                 "failed to read existing provenance file '{}': {e}",
                 input.out_path.display()
             )
         })?;
-        validate_existing_provenance(&existing, &input.project.project_id)?;
-        append_milestone_entry(&existing, &entry_json)?
+        parse_existing_provenance(&existing, &input.project.project_id)?
     } else {
-        format!(
-            "{{\n  \"schema_version\": 1,\n  \"project_id\": \"{}\",\n  \"milestones\": [\n{entry_json}\n  ]\n}}\n",
-            json_escape(&input.project.project_id)
-        )
+        Vec::new()
     };
 
+    milestones.push(new_milestone);
+    let final_json = serialize_provenance(&input.project.project_id, &milestones);
     atomic_write_replace(input.out_path, final_json.as_bytes())?;
     Ok(master_sha)
 }
@@ -105,83 +170,325 @@ fn safe_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn validate_existing_provenance(existing: &str, expected_project_id: &str) -> Result<(), String> {
-    let trimmed = existing.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Err("existing --out file is not a valid provenance JSON object".to_string());
+fn serialize_provenance(project_id: &str, milestones: &[Milestone]) -> String {
+    let mut entries = Vec::with_capacity(milestones.len());
+    for m in milestones {
+        let mut fields = vec![
+            format!("      \"tag\": \"{}\"", json_escape(&m.tag)),
+            format!("      \"recorded_at\": \"{}\"", json_escape(&m.recorded_at)),
+            format!("      \"master_file\": \"{}\"", json_escape(&m.master_file)),
+            format!(
+                "      \"master_sha256\": \"{}\"",
+                json_escape(&m.master_sha256)
+            ),
+        ];
+        if let (Some(tf), Some(ts)) = (&m.timelapse_file, &m.timelapse_sha256) {
+            fields.push(format!("      \"timelapse_file\": \"{}\"", json_escape(tf)));
+            fields.push(format!(
+                "      \"timelapse_sha256\": \"{}\"",
+                json_escape(ts)
+            ));
+        }
+        if let Some(tool) = &m.tool {
+            fields.push(format!("      \"tool\": \"{}\"", json_escape(tool)));
+        }
+        entries.push(format!("    {{\n{}\n    }}", fields.join(",\n")));
     }
-    if !trimmed.contains("\"schema_version\": 1") {
-        return Err("existing --out file is missing '\"schema_version\": 1'".to_string());
+
+    format!(
+        "{{\n  \"schema_version\": 1,\n  \"project_id\": \"{}\",\n  \"milestones\": [\n{}\n  ]\n}}\n",
+        json_escape(project_id),
+        entries.join(",\n")
+    )
+}
+
+// --- Minimal strict zero-dependency JSON parser for provenance.json ---
+
+#[derive(Debug)]
+enum JsonVal {
+    Object(BTreeMap<String, JsonVal>),
+    Array(Vec<JsonVal>),
+    Str(String),
+    Int(i64),
+    Bool,
+    Null,
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
     }
-    let expected_pid = format!("\"project_id\": \"{}\"", json_escape(expected_project_id));
-    if !trimmed.contains(&expected_pid) {
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_root(mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        let val = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err("trailing characters after JSON root".to_string());
+        }
+        Ok(val)
+    }
+
+    fn parse_value(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected EOF in JSON".to_string())?;
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b'-' | b'0'..=b'9' => self.parse_int().map(JsonVal::Int),
+            b't' => self.consume_lit(b"true").map(|()| JsonVal::Bool),
+            b'f' => self.consume_lit(b"false").map(|()| JsonVal::Bool),
+            b'n' => self.consume_lit(b"null").map(|()| JsonVal::Null),
+            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(format!("expected ':' after JSON key '{key}'"));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("duplicate JSON key '{key}'"));
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_string()),
+            }
+        }
+        Ok(JsonVal::Object(map))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_string()),
+            }
+        }
+        Ok(JsonVal::Array(items))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected '\"' starting JSON string".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "truncated JSON escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\uXXXX escape".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid \\uXXXX escape".to_string())?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "invalid \\uXXXX hex".to_string())?;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| "invalid Unicode scalar in \\uXXXX".to_string())?;
+                            out.push(ch);
+                            self.pos += 4;
+                        }
+                        _ => return Err("unsupported JSON escape sequence".to_string()),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string".to_string()),
+                _ => {
+                    // Decode UTF-8 char from remaining slice starting at self.pos - 1.
+                    let rest = std::str::from_utf8(&self.bytes[self.pos - 1..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8() - 1;
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_int(&mut self) -> Result<i64, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == digit_start {
+            return Err("invalid JSON integer".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid JSON integer".to_string())?;
+        s.parse::<i64>()
+            .map_err(|_| format!("invalid JSON integer '{s}'"))
+    }
+}
+
+fn parse_existing_provenance(
+    raw: &str,
+    expected_project_id: &str,
+) -> Result<Vec<Milestone>, String> {
+    let root = JsonParser::new(raw).parse_root()?;
+    let JsonVal::Object(mut obj) = root else {
+        return Err("existing provenance.json root must be a JSON object".to_string());
+    };
+
+    match obj.remove("schema_version") {
+        Some(JsonVal::Int(1)) => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported provenance.json schema_version: {other:?} (expected 1)"
+            ));
+        }
+        None => return Err("existing provenance.json missing 'schema_version'".to_string()),
+    }
+
+    match obj.remove("project_id") {
+        Some(JsonVal::Str(pid)) if pid == expected_project_id => {}
+        Some(JsonVal::Str(pid)) => {
+            return Err(format!(
+                "existing provenance.json project_id '{pid}' does not match '{expected_project_id}'"
+            ));
+        }
+        _ => return Err("existing provenance.json missing string 'project_id'".to_string()),
+    }
+
+    let milestones_val = obj
+        .remove("milestones")
+        .ok_or_else(|| "existing provenance.json missing 'milestones'".to_string())?;
+
+    if !obj.is_empty() {
+        let extra: Vec<String> = obj.keys().cloned().collect();
         return Err(format!(
-            "existing provenance file project_id does not match '{expected_project_id}'"
+            "existing provenance.json contains unexpected top-level keys: {}",
+            extra.join(", ")
         ));
     }
-    if !trimmed.contains("\"milestones\": [") {
-        return Err("existing --out file is missing '\"milestones\": ['".to_string());
+
+    let JsonVal::Array(arr) = milestones_val else {
+        return Err("existing provenance.json 'milestones' must be an array".to_string());
+    };
+
+    let mut parsed = Vec::with_capacity(arr.len());
+    for item in arr {
+        let JsonVal::Object(mut m) = item else {
+            return Err("each entry in provenance.json 'milestones' must be an object".to_string());
+        };
+        let tag = take_req_str(&mut m, "tag")?;
+        let recorded_at = take_req_str(&mut m, "recorded_at")?;
+        let master_file = take_req_str(&mut m, "master_file")?;
+        let master_sha256 = take_req_str(&mut m, "master_sha256")?;
+        let timelapse_file = take_opt_str(&mut m, "timelapse_file")?;
+        let timelapse_sha256 = take_opt_str(&mut m, "timelapse_sha256")?;
+        let tool = take_opt_str(&mut m, "tool")?;
+        if !m.is_empty() {
+            let extra: Vec<String> = m.keys().cloned().collect();
+            return Err(format!(
+                "unexpected milestone keys in provenance.json: {}",
+                extra.join(", ")
+            ));
+        }
+        parsed.push(Milestone {
+            tag,
+            recorded_at,
+            master_file,
+            master_sha256,
+            timelapse_file,
+            timelapse_sha256,
+            tool,
+        });
     }
-    Ok(())
+    Ok(parsed)
 }
 
-fn build_entry_json(
-    tag: &str,
-    recorded_at: &str,
-    master_file: &str,
-    master_sha256: &str,
-    timelapse: Option<&(String, String)>,
-    tool_label: Option<&str>,
-) -> String {
-    let mut lines = Vec::new();
-    lines.push("    {".to_string());
-    lines.push(format!("      \"tag\": \"{}\",", json_escape(tag)));
-    lines.push(format!(
-        "      \"recorded_at\": \"{}\",",
-        json_escape(recorded_at)
-    ));
-    lines.push(format!(
-        "      \"master_file\": \"{}\",",
-        json_escape(master_file)
-    ));
-    lines.push(format!("      \"master_sha256\": \"{master_sha256}\""));
-    if let Some((path, sha)) = timelapse {
-        if let Some(last) = lines.last_mut() {
-            last.push(',');
-        }
-        lines.push(format!(
-            "      \"timelapse_file\": \"{}\",",
-            json_escape(path)
-        ));
-        lines.push(format!("      \"timelapse_sha256\": \"{sha}\""));
+fn take_req_str(map: &mut BTreeMap<String, JsonVal>, key: &str) -> Result<String, String> {
+    match map.remove(key) {
+        Some(JsonVal::Str(s)) => Ok(s),
+        _ => Err(format!("provenance milestone missing string field '{key}'")),
     }
-    if let Some(tool) = tool_label {
-        if let Some(last) = lines.last_mut() {
-            last.push(',');
-        }
-        lines.push(format!("      \"tool\": \"{}\"", json_escape(tool)));
-    }
-    lines.push("    }".to_string());
-    lines.join("\n")
 }
 
-fn append_milestone_entry(existing: &str, entry_json: &str) -> Result<String, String> {
-    let close_bracket = existing
-        .rfind(']')
-        .ok_or_else(|| "existing provenance.json is missing milestones closing ']'".to_string())?;
-    let before = &existing[..close_bracket];
-    let after = &existing[close_bracket..];
-
-    let trimmed_before = before.trim_end();
-    let needs_comma = !trimmed_before.ends_with('[');
-    let mut out = String::with_capacity(existing.len() + entry_json.len() + 8);
-    out.push_str(trimmed_before);
-    if needs_comma {
-        out.push(',');
+fn take_opt_str(map: &mut BTreeMap<String, JsonVal>, key: &str) -> Result<Option<String>, String> {
+    match map.remove(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Str(s)) => Ok(Some(s)),
+        _ => Err(format!(
+            "provenance milestone field '{key}' must be a string"
+        )),
     }
-    out.push('\n');
-    out.push_str(entry_json);
-    out.push_str("\n  ");
-    out.push_str(after);
-    Ok(out)
 }

@@ -1,4 +1,4 @@
-//! Zero-dependency binary header, CRC-32, EOI, and metadata inspector for PNG, JPEG, and PSD.
+//! Zero-dependency binary header, CRC-32, EOI, 8BIM, and metadata inspector for PNG, JPEG, and PSD.
 
 use std::fs;
 use std::io;
@@ -44,7 +44,7 @@ pub fn is_png_metadata_chunk(chunk_type: &[u8]) -> bool {
     matches!(chunk_type, b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME")
 }
 
-/// Shared JPEG metadata marker filter (all APP1..=APP15 and COM; preserves APP0 JFIF).
+/// Shared JPEG metadata marker filter (all APP1..=APP15 and COM; APP0 JFIF handled separately).
 pub fn is_jpeg_metadata_marker(marker: u8) -> bool {
     (0xE1..=0xEF).contains(&marker) || marker == 0xFE
 }
@@ -126,6 +126,12 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
 
         match chunk_type {
             b"IHDR" => {
+                if seen_ihdr {
+                    return Err("duplicate PNG IHDR chunk".to_string());
+                }
+                if pos != 8 {
+                    return Err("PNG IHDR must be the first chunk".to_string());
+                }
                 if payload.len() != 13 {
                     return Err("invalid PNG IHDR chunk length".to_string());
                 }
@@ -218,6 +224,7 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
     let mut height_px = 0u32;
     let mut color_mode = String::new();
     let mut dpi = None;
+    let mut seen_sof = false;
     let mut seen_eoi = false;
     let mut metadata_findings = Vec::new();
 
@@ -263,7 +270,7 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
 
         match marker {
             0xE0 => {
-                if payload.len() >= 12 && &payload[..5] == b"JFIF\0" {
+                if payload.len() >= 14 && &payload[..5] == b"JFIF\0" {
                     let units = payload[7];
                     let x_den = u16::from_be_bytes([payload[8], payload[9]]);
                     if units == 1 && x_den > 0 {
@@ -271,9 +278,11 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                     } else if units == 2 && x_den > 0 {
                         dpi = Some((f64::from(x_den) * 2.54).round() as u32);
                     }
-                    if payload.len() > 14 {
+                    if payload.len() > 14 || payload[12] != 0 || payload[13] != 0 {
                         metadata_findings.push("JPEG APP0 JFIF contains embedded thumbnail".into());
                     }
+                } else {
+                    metadata_findings.push("JPEG non-JFIF APP0 segment present".into());
                 }
             }
             m if is_jpeg_metadata_marker(m) => {
@@ -285,6 +294,9 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                 }
             }
             0xC0..=0xC2 if payload.len() >= 6 => {
+                if seen_sof {
+                    return Err("duplicate JPEG SOF marker".to_string());
+                }
                 height_px = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
                 width_px = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
                 let comps = payload[5];
@@ -294,9 +306,9 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                     4 => "CMYK".to_string(),
                     _ => format!("CH{comps}"),
                 };
+                seen_sof = true;
             }
             0xDA => {
-                // Advance past SOS header and scan entropy-coded data until next non-stuffed marker.
                 pos += seg_len;
                 pos = scan_jpeg_entropy_to_marker(data, pos)?;
                 continue;
@@ -306,7 +318,7 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
         pos += seg_len;
     }
 
-    if width_px == 0 || height_px == 0 || !seen_eoi {
+    if !seen_sof || width_px == 0 || height_px == 0 || !seen_eoi {
         return Err("corrupted or truncated JPEG (missing SOF dimensions or EOI)".to_string());
     }
 
@@ -370,7 +382,26 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
         return Err("corrupted PSD dimensions".to_string());
     }
 
+    let mut dpi = None;
     let mut metadata_findings = Vec::new();
+
+    // Parse PSD Color Mode Data section + Image Resources (8BIM) section when present.
+    if data.len() >= 30 {
+        let color_len = u32::from_be_bytes([data[26], data[27], data[28], data[29]]) as usize;
+        let res_len_pos = 30usize.saturating_add(color_len);
+        if res_len_pos + 4 <= data.len() {
+            let res_len = u32::from_be_bytes([
+                data[res_len_pos],
+                data[res_len_pos + 1],
+                data[res_len_pos + 2],
+                data[res_len_pos + 3],
+            ]) as usize;
+            let res_start = res_len_pos + 4;
+            let res_end = res_start.saturating_add(res_len).min(data.len());
+            parse_psd_image_resources(&data[res_start..res_end], &mut dpi, &mut metadata_findings);
+        }
+    }
+
     if let Some(detail) = scan_sensitive_bytes(data) {
         metadata_findings.push(format!("PSD metadata: {detail}"));
     }
@@ -379,12 +410,69 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
         format: ImageFormat::Psd,
         width_px,
         height_px,
-        dpi: None,
+        dpi,
         color_mode,
         has_alpha,
         size_bytes: data.len() as u64,
         metadata_findings,
     })
+}
+
+fn parse_psd_image_resources(
+    res: &[u8],
+    dpi: &mut Option<u32>,
+    metadata_findings: &mut Vec<String>,
+) {
+    let mut pos = 0usize;
+    while pos + 12 <= res.len() {
+        if &res[pos..pos + 4] != b"8BIM" {
+            break;
+        }
+        let res_id = u16::from_be_bytes([res[pos + 4], res[pos + 5]]);
+        pos += 6;
+        // Pascal string name padded to even total length (length byte + name bytes).
+        if pos >= res.len() {
+            break;
+        }
+        let name_len = usize::from(res[pos]);
+        let padded_name = if (1 + name_len).is_multiple_of(2) {
+            1 + name_len
+        } else {
+            2 + name_len
+        };
+        pos = pos.saturating_add(padded_name);
+        if pos + 4 > res.len() {
+            break;
+        }
+        let data_len =
+            u32::from_be_bytes([res[pos], res[pos + 1], res[pos + 2], res[pos + 3]]) as usize;
+        pos += 4;
+        if pos.saturating_add(data_len) > res.len() {
+            break;
+        }
+        let block = &res[pos..pos + data_len];
+        match res_id {
+            0x03ED if block.len() >= 4 => {
+                // ResolutionInfo: hRes is 16.16 fixed-point pixels/inch.
+                let hres_fixed = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+                let computed = hres_fixed >> 16;
+                if computed > 0 {
+                    *dpi = Some(computed);
+                }
+            }
+            0x0404 => metadata_findings.push("PSD 8BIM resource 0x0404 (IPTC-NAA) present".into()),
+            0x0422 => metadata_findings.push("PSD 8BIM resource 0x0422 (EXIF 1) present".into()),
+            0x0423 => metadata_findings.push("PSD 8BIM resource 0x0423 (EXIF 3) present".into()),
+            0x0424 => metadata_findings.push("PSD 8BIM resource 0x0424 (XMP) present".into()),
+            _ => {}
+        }
+        let padded_data = if data_len.is_multiple_of(2) {
+            data_len
+        } else {
+            data_len + 1
+        };
+        pos = pos.saturating_add(padded_data);
+    }
 }
 
 fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {

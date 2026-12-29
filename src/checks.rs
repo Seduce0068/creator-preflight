@@ -221,7 +221,8 @@ pub fn run_preflight_checks(
 
     // 3. Rights linkage & third-party asset whitelist verification
     if let Some(rights_rec) = rights {
-        let id_ok = rights_rec.project_id.is_empty() || rights_rec.project_id == project.project_id;
+        let id_ok =
+            !rights_rec.project_id.is_empty() && rights_rec.project_id == project.project_id;
         items.push(CheckItem {
             name: "rights_project_link".to_string(),
             passed: id_ok,

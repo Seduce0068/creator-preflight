@@ -345,6 +345,18 @@ pub fn parse_rights(raw: &str) -> Result<RightsRecord, String> {
     if rec.work_id.is_empty() {
         return Err("rights record missing required field 'work_id'".to_string());
     }
+    if rec.project_id.is_empty() {
+        return Err("rights record missing required field 'project_id'".to_string());
+    }
+    if rec.portfolio_allowed.is_none() {
+        return Err("rights record missing required field 'portfolio_allowed'".to_string());
+    }
+    if rec.embargo_until.is_none() {
+        return Err(
+            "rights record missing required field 'embargo_until' (use RFC 3339, 'tbd', or 'none')"
+                .to_string(),
+        );
+    }
     Ok(rec)
 }
 

@@ -9,14 +9,15 @@ pub struct Timestamp {
 }
 
 /// Parses an RFC 3339 timestamp with explicit numeric offset (`+HH:MM` / `-HH:MM`)
-/// into UTC `(secs, nanos)`. Rejects non-ASCII, `Z` suffix, signed digits, and date-only strings.
+/// into UTC `(secs, nanos)`. Rejects non-ASCII (including Unicode whitespace), `Z` suffix,
+/// signed digits, and date-only strings.
 pub fn parse_rfc3339(input: &str) -> Result<Timestamp, String> {
-    let s = input.trim();
-    if !s.is_ascii() {
+    if !input.is_ascii() {
         return Err(format!(
             "invalid RFC 3339 timestamp '{input}' (must be ASCII)"
         ));
     }
+    let s = input.trim_ascii();
     if s.len() < 25 {
         return Err(format!(
             "invalid RFC 3339 timestamp '{input}' (expected YYYY-MM-DDTHH:MM:SS+HH:MM)"
@@ -190,6 +191,7 @@ mod tests {
         assert!(parse_rfc3339("2026-12-30T00:00:00Z").is_err());
         assert!(parse_rfc3339("2026-12-30").is_err());
         assert!(parse_rfc3339("2026-12-30T00:00:あああああああああ").is_err());
+        assert!(parse_rfc3339("\u{3000}2026-12-30T00:00:00+00:00").is_err());
         assert!(parse_rfc3339("+999-12-30T00:00:00+00:00").is_err());
     }
 }
