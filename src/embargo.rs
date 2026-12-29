@@ -28,6 +28,10 @@ pub fn verify_embargo(
         .map(ToString::to_string)
         .unwrap_or_else(|| format_epoch_utc(now_ts.secs));
 
+    if let Some(r) = rights {
+        r.validate()?;
+    }
+
     if project.visibility != "public" {
         return Ok(EmbargoVerdict {
             allowed: false,

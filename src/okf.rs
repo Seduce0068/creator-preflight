@@ -51,7 +51,12 @@ impl RightsRecord {
             return Err("rights record missing required field 'portfolio_allowed'".to_string());
         }
         match self.embargo_until.as_deref() {
-            Some(v) if !v.is_empty() => Ok(()),
+            Some(v) if !v.is_empty() => {
+                if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("tbd") {
+                    crate::rfc3339::parse_rfc3339(v)?;
+                }
+                Ok(())
+            }
             _ => Err("rights record missing required field 'embargo_until' (use RFC 3339, 'tbd', or 'none')".to_string()),
         }
     }

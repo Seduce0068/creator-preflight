@@ -313,9 +313,14 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                         "malformed JPEG SOF marker 0x{m:02X} (payload too short)"
                     ));
                 }
+                let comps = payload[5];
+                if comps == 0 || payload.len() != 6 + 3 * usize::from(comps) {
+                    return Err(format!(
+                        "malformed JPEG SOF marker 0x{m:02X} (invalid component table length)"
+                    ));
+                }
                 height_px = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
                 width_px = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
-                let comps = payload[5];
                 color_mode = match comps {
                     1 => "GRAY".to_string(),
                     3 => "RGB".to_string(),
@@ -488,14 +493,19 @@ fn parse_psd_image_resources(
         }
         let block = &res[pos..block_end];
         match res_id {
-            0x03ED if block.len() >= 6 => {
-                // ResolutionInfo: hRes is 16.16 fixed-point, hResUnit 1 = px/inch, 2 = px/cm.
+            0x03ED => {
+                if block.len() < 6 {
+                    return Err("truncated PSD 8BIM 0x03ED ResolutionInfo block".to_string());
+                }
                 let hres_fixed = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
                 let hres_unit = u16::from_be_bytes([block[4], block[5]]);
                 let hres = f64::from(hres_fixed) / 65536.0;
                 let computed = match hres_unit {
+                    1 => hres.round() as u32,
                     2 => (hres * 2.54).round() as u32,
-                    _ => hres.round() as u32,
+                    other => {
+                        return Err(format!("unsupported PSD ResolutionInfo unit {other}"));
+                    }
                 };
                 if computed > 0 {
                     *dpi = Some(computed);
@@ -512,9 +522,13 @@ fn parse_psd_image_resources(
         } else {
             data_len + 1
         };
-        pos = pos
+        let next_pos = pos
             .checked_add(padded_data)
             .ok_or_else(|| "PSD 8BIM padded data overflow".to_string())?;
+        if next_pos > res.len() {
+            return Err("truncated PSD 8BIM odd-length padding byte".to_string());
+        }
+        pos = next_pos;
     }
     Ok(())
 }

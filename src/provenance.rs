@@ -1,4 +1,4 @@
-//! Immutable provenance recorder with CoW guard, stale-reclaiming lockfile, strict depth-capped JSON parser, and atomic rename.
+//! Immutable provenance recorder with CoW guard, OS advisory file locking (std::fs::File::lock), strict depth-capped JSON parser, and atomic rename.
 
 use crate::checks::json_escape;
 use crate::okf::ProjectManifest;
@@ -7,11 +7,8 @@ use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, SystemTime};
 
 const MAX_JSON_DEPTH: usize = 16;
 
@@ -36,15 +33,24 @@ struct Milestone {
     tool: Option<String>,
 }
 
-struct FileLock {
-    path: PathBuf,
+/// OS-kernel advisory exclusive lock (`File::lock()` / `flock` on Unix, `LockFileEx` on Windows).
+/// Automatically released by the OS kernel on drop or abrupt crash (SIGKILL), with zero stale-lock
+/// races and zero risk of unlinking another holder's lock file.
+struct OsFileLock {
+    _file: File,
 }
 
-impl FileLock {
+impl OsFileLock {
     fn acquire(target: &Path) -> Result<Self, String> {
         let mut lock_os = target.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
+        if is_symlink(&lock_path) {
+            return Err(format!(
+                "Copy-on-Write violation: provenance lock path '{}' is a symlink",
+                lock_path.display()
+            ));
+        }
         if let Some(parent) = lock_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -55,82 +61,26 @@ impl FileLock {
                 })?;
             }
         }
-        let pid_banner = format!("pid={}\n", std::process::id());
-        for attempt in 0..200u32 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = f.write_all(pid_banner.as_bytes());
-                    let _ = f.sync_all();
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale_lock(&lock_path, attempt) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "failed to acquire provenance lock '{}': {e}",
-                        lock_path.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "timed out waiting for provenance lock '{}'",
-            lock_path.display()
-        ))
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "failed to open provenance lock '{}': {e}",
+                    lock_path.display()
+                )
+            })?;
+        file.lock().map_err(|e| {
+            format!(
+                "failed to acquire OS lock on '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
     }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn is_stale_lock(lock_path: &Path, attempt: u32) -> bool {
-    let Ok(meta) = fs::symlink_metadata(lock_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    let age = meta
-        .modified()
-        .ok()
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .unwrap_or_default();
-
-    if age > Duration::from_secs(30) {
-        return true;
-    }
-
-    if let Ok(content) = fs::read_to_string(lock_path) {
-        if let Some(pid_str) = content.trim().strip_prefix("pid=") {
-            if let Ok(pid) = pid_str.parse::<u32>() {
-                if pid == std::process::id() {
-                    // Another thread in this process holds the lock; wait briefly.
-                    return false;
-                }
-                // On Linux/procfs, if /proc exists and /proc/<pid> does not, owner process is dead.
-                if Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists() {
-                    return true;
-                }
-                return false;
-            }
-        }
-    }
-
-    // Empty or corrupt lock file with no valid live PID: give a brief grace window for in-flight write,
-    // then reclaim so a crashed/orphaned lock never permanently blocks record-provenance.
-    attempt >= 5 && age >= Duration::from_millis(50)
 }
 
 fn validate_out_path_ancestors(out_path: &Path) -> Result<(), String> {
@@ -216,7 +166,15 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
         tool: input.tool_label.map(ToString::to_string),
     };
 
-    let _lock = FileLock::acquire(input.out_path)?;
+    let _lock = OsFileLock::acquire(input.out_path)?;
+
+    // Re-check ancestors & identity under lock before writing.
+    validate_out_path_ancestors(input.out_path)?;
+    if same_file_identity(input.out_path, input.master_path) {
+        return Err(
+            "Copy-on-Write violation: --out resolves to the same file as --master".to_string(),
+        );
+    }
 
     let mut milestones = if input.out_path.exists() {
         let existing = fs::read_to_string(input.out_path).map_err(|e| {
@@ -317,17 +275,24 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting depth exceeds limit".to_string());
-        }
         self.skip_ws();
         let &b = self
             .bytes
             .get(self.pos)
             .ok_or_else(|| "unexpected EOF in JSON".to_string())?;
         match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
+            b'{' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting depth exceeds limit".to_string());
+                }
+                self.parse_object(depth + 1)
+            }
+            b'[' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting depth exceeds limit".to_string());
+                }
+                self.parse_array(depth + 1)
+            }
             b'"' => self.parse_string().map(JsonVal::Str),
             b'-' | b'0'..=b'9' => self.parse_int().map(JsonVal::Int),
             b't' => self.consume_lit(b"true").map(|()| JsonVal::Bool),

@@ -121,6 +121,7 @@ fn build_synthetic_jpeg(
     sof.extend_from_slice(&height.to_be_bytes());
     sof.extend_from_slice(&width.to_be_bytes());
     sof.push(3);
+    sof.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
     out.extend_from_slice(&[0xFF, 0xC0]);
     out.extend_from_slice(&((sof.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&sof);
@@ -916,7 +917,6 @@ fn regression_rights_sof_iend_and_stale_lock() {
         out_path: &prov_path,
     })
     .unwrap();
-    assert!(!lock_path.exists());
 
     // Empty orphan lock
     fs::write(&lock_path, "").unwrap();
@@ -947,6 +947,131 @@ fn regression_rights_sof_iend_and_stale_lock() {
         out_path: &deep_path,
     })
     .is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_os_lock_psd_units_and_boundaries() {
+    let dir = temp_dir("os_lock_and_bounds");
+    let project = parse_project(include_str!("../templates/project.okf.yaml")).unwrap();
+    let rights = parse_rights(include_str!("../templates/rights.okf.yaml")).unwrap();
+    let whitelist =
+        parse_whitelist(include_str!("../templates/assets-whitelist.okf.yaml")).unwrap();
+
+    // 1. Exact DPI boundary: 349 fails when min_dpi=350, 350 passes
+    let png_349 = dir.join("clienta_kv_349.png");
+    fs::write(
+        &png_349,
+        build_synthetic_png(3840, 2160, 2, Some(349), None, false, None),
+    )
+    .unwrap();
+    let rep_349 =
+        run_preflight_checks(&project, &png_349, None, Some(&rights), Some(&whitelist)).unwrap();
+    assert!(!rep_349.passed);
+    assert!(rep_349.items.iter().any(|i| i.name == "dpi" && !i.passed));
+
+    // 2. Malformed rights with nda_private visibility must still return Err (not Ok(allowed=false))
+    let mut bad_rights = rights.clone();
+    bad_rights.embargo_until = Some("not-a-timestamp".to_string());
+    assert!(verify_embargo(
+        &project,
+        Some(&bad_rights),
+        Some("2028-01-01T00:00:00+09:00")
+    )
+    .is_err());
+
+    // 3. PSD px/cm unit=2 (100 px/cm -> 254 DPI) and malformed 8BIM rejection
+    let mut psd_cm = build_synthetic_psd(100, 100, 3, 3, None, false);
+    // Replace empty Image Resources (last 4 bytes) with 0x03ED unit=2 (100 px/cm)
+    let len = psd_cm.len();
+    psd_cm.truncate(len - 4);
+    let mut res = Vec::new();
+    res.extend_from_slice(b"8BIM");
+    res.extend_from_slice(&0x03EDu16.to_be_bytes());
+    res.extend_from_slice(&[0, 0]);
+    let mut info = Vec::new();
+    info.extend_from_slice(&(100u32 << 16).to_be_bytes());
+    info.extend_from_slice(&2u16.to_be_bytes()); // px/cm
+    info.extend_from_slice(&1u16.to_be_bytes());
+    info.extend_from_slice(&(100u32 << 16).to_be_bytes());
+    info.extend_from_slice(&2u16.to_be_bytes());
+    info.extend_from_slice(&1u16.to_be_bytes());
+    res.extend_from_slice(&(info.len() as u32).to_be_bytes());
+    res.extend_from_slice(&info);
+    psd_cm.extend_from_slice(&(res.len() as u32).to_be_bytes());
+    psd_cm.extend_from_slice(&res);
+    let cm_info = inspect_bytes(&psd_cm).unwrap();
+    assert_eq!(cm_info.dpi, Some(254));
+
+    let mut bad_8bim = build_synthetic_psd(100, 100, 3, 3, None, false);
+    let blen = bad_8bim.len();
+    bad_8bim.truncate(blen - 4);
+    bad_8bim.extend_from_slice(&4u32.to_be_bytes());
+    bad_8bim.extend_from_slice(b"NOPE");
+    assert!(inspect_bytes(&bad_8bim).is_err());
+
+    // 4. OS advisory lock: live holder blocks writer until released, never preempted or deleted
+    let master = dir.join("kv_v1.psd");
+    fs::write(
+        &master,
+        build_synthetic_psd(3840, 2160, 3, 3, Some(350), false),
+    )
+    .unwrap();
+    let prov_path = dir.join("prov_live_lock.json");
+    let lock_path = dir.join("prov_live_lock.json.lock");
+    let held_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held_lock.lock().unwrap();
+
+    let proj_c = project.clone();
+    let master_c = master.clone();
+    let prov_c = prov_path.clone();
+    let writer = thread::spawn(move || {
+        record_provenance(&ProvenanceInput {
+            project: &proj_c,
+            tag: "after-unlock",
+            master_path: &master_c,
+            timelapse_path: None,
+            tool_label: None,
+            recorded_at_override: Some("2026-12-30T01:05:00+09:00"),
+            out_path: &prov_c,
+        })
+        .unwrap();
+    });
+
+    // While lock is held, writer must not have written yet
+    thread::sleep(std::time::Duration::from_millis(80));
+    assert!(!prov_path.exists());
+    drop(held_lock);
+    writer.join().unwrap();
+    assert!(fs::read_to_string(&prov_path)
+        .unwrap()
+        .contains("\"after-unlock\""));
+
+    // 5. Provenance symlinked parent dir rejected
+    #[cfg(unix)]
+    {
+        let real_sub = dir.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym_sub = dir.join("sym_sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        assert!(record_provenance(&ProvenanceInput {
+            project: &project,
+            tag: "bad-parent",
+            master_path: &master,
+            timelapse_path: None,
+            tool_label: None,
+            recorded_at_override: Some("2026-12-30T01:06:00+09:00"),
+            out_path: &sym_sub.join("prov.json"),
+        })
+        .is_err());
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
