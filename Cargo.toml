@@ -1,0 +1,8 @@
+[package]
+name = "creator-preflight"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency deterministic preflight checker, provenance recorder, and embargo/metadata gate for creators and illustrators."
+
+[dependencies]

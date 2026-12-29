@@ -1,0 +1,19 @@
+type: RightsRecord
+work_id: "work-2026-001"
+project_id: "2026-001-client-a"
+copyright_owner: "creator"
+transfer_article_27_28: false
+moral_rights_waiver: "limited"
+moral_rights_note: "トリミングおよび軽微な色調補正のみ許容"
+exclusivity: "exclusive"
+credit_required: true
+credit_name: "Creator Name"
+portfolio_allowed: true
+embargo_until: "2027-03-01T00:00:00+09:00"
+watermark_required: true
+third_party_assets:
+  - "font-source-han-sans"
+  - "brush-pack-commercial-01"
+generated:
+  by: "creator-preflight"
+  at: "2026-12-30T01:02:00+09:00"

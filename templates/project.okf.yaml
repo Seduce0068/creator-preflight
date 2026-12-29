@@ -1,0 +1,24 @@
+type: Project
+project_id: "2026-001-client-a"
+title: "Client A キービジュアル制作"
+client: "Client A"
+status: "wip"
+visibility: "nda_private"
+embargo_until: "2027-03-01T00:00:00+09:00"
+revision_limit: 2
+revisions_used: 0
+deliverables:
+  - id: "kv-main"
+    filename_prefix: "clienta_kv_"
+    allowed_extensions: "png,psd"
+    width_px: 3840
+    height_px: 2160
+    dpi: 350
+    color_mode: "RGB"
+    require_alpha: false
+    max_size_mb: 200
+    strip_metadata: true
+    due_at: "2027-01-20T18:00:00+09:00"
+generated:
+  by: "creator-preflight"
+  at: "2026-12-30T01:02:00+09:00"
