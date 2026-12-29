@@ -61,6 +61,7 @@ pub fn verify_embargo(
 
     // Fail-closed enforcement for RightsRecord: project_id, portfolio_allowed, and embargo_until are all required.
     if let Some(r) = rights {
+        r.validate()?;
         if r.project_id.is_empty() {
             return Err("rights record missing required 'project_id' (fail-closed)".to_string());
         }

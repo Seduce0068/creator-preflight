@@ -49,6 +49,14 @@ pub fn is_jpeg_metadata_marker(marker: u8) -> bool {
     (0xE1..=0xEF).contains(&marker) || marker == 0xFE
 }
 
+/// All JPEG Start-Of-Frame markers (SOF0..=SOF3, SOF5..=SOF7, SOF9..=SOF11, SOF13..=SOF15).
+pub fn is_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
 /// Standard IEEE 802.3 CRC-32 for PNG chunk verification.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -181,6 +189,9 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
                 }
             }
             b"IEND" => {
+                if !payload.is_empty() {
+                    return Err("invalid PNG IEND chunk (non-empty payload)".to_string());
+                }
                 seen_iend = true;
                 pos = payload_end + 4;
                 if pos < data.len() {
@@ -293,9 +304,14 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                     metadata_findings.push(format!("JPEG {label} metadata segment present"));
                 }
             }
-            0xC0..=0xC2 if payload.len() >= 6 => {
+            m if is_jpeg_sof_marker(m) => {
                 if seen_sof {
-                    return Err("duplicate JPEG SOF marker".to_string());
+                    return Err(format!("duplicate JPEG SOF marker 0x{m:02X}"));
+                }
+                if payload.len() < 6 {
+                    return Err(format!(
+                        "malformed JPEG SOF marker 0x{m:02X} (payload too short)"
+                    ));
                 }
                 height_px = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
                 width_px = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
@@ -386,10 +402,21 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
     let mut metadata_findings = Vec::new();
 
     // Parse PSD Color Mode Data section + Image Resources (8BIM) section when present.
-    if data.len() >= 30 {
+    if data.len() > 26 {
+        if data.len() < 30 {
+            return Err("truncated PSD color mode data length".to_string());
+        }
         let color_len = u32::from_be_bytes([data[26], data[27], data[28], data[29]]) as usize;
-        let res_len_pos = 30usize.saturating_add(color_len);
-        if res_len_pos + 4 <= data.len() {
+        let res_len_pos = 30usize
+            .checked_add(color_len)
+            .ok_or_else(|| "PSD color mode data length overflow".to_string())?;
+        if res_len_pos > data.len() {
+            return Err("truncated PSD color mode data".to_string());
+        }
+        if res_len_pos < data.len() {
+            if res_len_pos + 4 > data.len() {
+                return Err("truncated PSD image resources length".to_string());
+            }
             let res_len = u32::from_be_bytes([
                 data[res_len_pos],
                 data[res_len_pos + 1],
@@ -397,8 +424,13 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
                 data[res_len_pos + 3],
             ]) as usize;
             let res_start = res_len_pos + 4;
-            let res_end = res_start.saturating_add(res_len).min(data.len());
-            parse_psd_image_resources(&data[res_start..res_end], &mut dpi, &mut metadata_findings);
+            let res_end = res_start
+                .checked_add(res_len)
+                .ok_or_else(|| "PSD image resources length overflow".to_string())?;
+            if res_end > data.len() {
+                return Err("truncated PSD image resources section".to_string());
+            }
+            parse_psd_image_resources(&data[res_start..res_end], &mut dpi, &mut metadata_findings)?;
         }
     }
 
@@ -422,17 +454,16 @@ fn parse_psd_image_resources(
     res: &[u8],
     dpi: &mut Option<u32>,
     metadata_findings: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     let mut pos = 0usize;
-    while pos + 12 <= res.len() {
-        if &res[pos..pos + 4] != b"8BIM" {
-            break;
+    while pos < res.len() {
+        if pos + 6 > res.len() || &res[pos..pos + 4] != b"8BIM" {
+            return Err("malformed PSD 8BIM resource header".to_string());
         }
         let res_id = u16::from_be_bytes([res[pos + 4], res[pos + 5]]);
         pos += 6;
-        // Pascal string name padded to even total length (length byte + name bytes).
         if pos >= res.len() {
-            break;
+            return Err("truncated PSD 8BIM resource name".to_string());
         }
         let name_len = usize::from(res[pos]);
         let padded_name = if (1 + name_len).is_multiple_of(2) {
@@ -440,22 +471,32 @@ fn parse_psd_image_resources(
         } else {
             2 + name_len
         };
-        pos = pos.saturating_add(padded_name);
+        pos = pos
+            .checked_add(padded_name)
+            .ok_or_else(|| "PSD 8BIM name length overflow".to_string())?;
         if pos + 4 > res.len() {
-            break;
+            return Err("truncated PSD 8BIM resource size".to_string());
         }
         let data_len =
             u32::from_be_bytes([res[pos], res[pos + 1], res[pos + 2], res[pos + 3]]) as usize;
         pos += 4;
-        if pos.saturating_add(data_len) > res.len() {
-            break;
+        let block_end = pos
+            .checked_add(data_len)
+            .ok_or_else(|| "PSD 8BIM data length overflow".to_string())?;
+        if block_end > res.len() {
+            return Err("truncated PSD 8BIM resource payload".to_string());
         }
-        let block = &res[pos..pos + data_len];
+        let block = &res[pos..block_end];
         match res_id {
-            0x03ED if block.len() >= 4 => {
-                // ResolutionInfo: hRes is 16.16 fixed-point pixels/inch.
+            0x03ED if block.len() >= 6 => {
+                // ResolutionInfo: hRes is 16.16 fixed-point, hResUnit 1 = px/inch, 2 = px/cm.
                 let hres_fixed = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
-                let computed = hres_fixed >> 16;
+                let hres_unit = u16::from_be_bytes([block[4], block[5]]);
+                let hres = f64::from(hres_fixed) / 65536.0;
+                let computed = match hres_unit {
+                    2 => (hres * 2.54).round() as u32,
+                    _ => hres.round() as u32,
+                };
                 if computed > 0 {
                     *dpi = Some(computed);
                 }
@@ -471,8 +512,11 @@ fn parse_psd_image_resources(
         } else {
             data_len + 1
         };
-        pos = pos.saturating_add(padded_data);
+        pos = pos
+            .checked_add(padded_data)
+            .ok_or_else(|| "PSD 8BIM padded data overflow".to_string())?;
     }
+    Ok(())
 }
 
 fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {

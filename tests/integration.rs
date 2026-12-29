@@ -310,19 +310,30 @@ third_party_assets: ["font-source-han-sans", "evil-unregistered-font"]
     assert!(failed_names.contains(&"metadata_hygiene"));
     assert!(failed_names.contains(&"third_party_assets"));
 
-    // Empty or mismatched rights.project_id must fail rights_project_link
+    // Empty rights.project_id must fail-closed with Err (exit 2); mismatched must fail rights_project_link
     let mut empty_pid_rights = rights.clone();
     empty_pid_rights.project_id.clear();
-    let empty_pid_report = run_preflight_checks(
+    assert!(run_preflight_checks(
         &project,
         &good_png,
         None,
         Some(&empty_pid_rights),
+        Some(&whitelist)
+    )
+    .is_err());
+
+    let mut mismatch_rights = rights.clone();
+    mismatch_rights.project_id = "other-project".to_string();
+    let mismatch_report = run_preflight_checks(
+        &project,
+        &good_png,
+        None,
+        Some(&mismatch_rights),
         Some(&whitelist),
     )
     .unwrap();
-    assert!(!empty_pid_report.passed);
-    assert!(empty_pid_report
+    assert!(!mismatch_report.passed);
+    assert!(mismatch_report
         .items
         .iter()
         .any(|i| i.name == "rights_project_link" && !i.passed));
@@ -811,6 +822,131 @@ fn cli_binary_exit_codes_and_error_handling() {
         .output()
         .unwrap();
     assert_eq!(out_allow.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_rights_sof_iend_and_stale_lock() {
+    let dir = temp_dir("regressions");
+    let project = parse_project(include_str!("../templates/project.okf.yaml")).unwrap();
+    let rights = parse_rights(include_str!("../templates/rights.okf.yaml")).unwrap();
+    let whitelist =
+        parse_whitelist(include_str!("../templates/assets-whitelist.okf.yaml")).unwrap();
+
+    let good_png = dir.join("clienta_kv_v1.png");
+    fs::write(
+        &good_png,
+        build_synthetic_png(3840, 2160, 2, Some(350), None, false, None),
+    )
+    .unwrap();
+
+    // 1. Per-field fail-closed RightsRecord checks in run_preflight_checks
+    let mut no_work_id = rights.clone();
+    no_work_id.work_id.clear();
+    assert!(run_preflight_checks(
+        &project,
+        &good_png,
+        None,
+        Some(&no_work_id),
+        Some(&whitelist)
+    )
+    .is_err());
+
+    let mut no_portfolio = rights.clone();
+    no_portfolio.portfolio_allowed = None;
+    assert!(run_preflight_checks(
+        &project,
+        &good_png,
+        None,
+        Some(&no_portfolio),
+        Some(&whitelist)
+    )
+    .is_err());
+
+    let mut no_embargo = rights.clone();
+    no_embargo.embargo_until = None;
+    assert!(run_preflight_checks(
+        &project,
+        &good_png,
+        None,
+        Some(&no_embargo),
+        Some(&whitelist)
+    )
+    .is_err());
+
+    // 2. Duplicate JPEG SOF3 (0xC3) and truncated SOF0 must be rejected
+    let mut dup_sof3 = build_synthetic_jpeg(100, 100, 72, false, false, false, None);
+    dup_sof3.truncate(dup_sof3.len() - 2);
+    dup_sof3.extend_from_slice(&[0xFF, 0xC3, 0, 8, 8, 0, 50, 0, 50, 3, 0xFF, 0xD9]);
+    assert!(inspect_bytes(&dup_sof3).is_err());
+
+    let short_sof = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 5, 8, 0, 50, 0xFF, 0xD9];
+    assert!(inspect_bytes(&short_sof).is_err());
+
+    // 3. Non-empty PNG IEND payload must be rejected
+    let mut bad_iend = Vec::new();
+    bad_iend.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bad_iend.extend_from_slice(&png_chunk(
+        b"IHDR",
+        &[0, 0, 0, 10, 0, 0, 0, 10, 8, 2, 0, 0, 0],
+    ));
+    bad_iend.extend_from_slice(&png_chunk(b"IEND", b"hidden"));
+    assert!(inspect_bytes(&bad_iend).is_err());
+
+    // 4. Stale provenance lockfile (dead PID and empty orphan) must be reclaimed automatically
+    let master = dir.join("kv_v1.psd");
+    fs::write(
+        &master,
+        build_synthetic_psd(3840, 2160, 3, 3, Some(350), false),
+    )
+    .unwrap();
+    let prov_path = dir.join("prov_stale.json");
+    let lock_path = dir.join("prov_stale.json.lock");
+
+    // Dead PID lock
+    fs::write(&lock_path, "pid=999999999\n").unwrap();
+    record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "v1-dead-pid",
+        master_path: &master,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T01:02:00+09:00"),
+        out_path: &prov_path,
+    })
+    .unwrap();
+    assert!(!lock_path.exists());
+
+    // Empty orphan lock
+    fs::write(&lock_path, "").unwrap();
+    record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "v2-empty-lock",
+        master_path: &master,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T01:03:00+09:00"),
+        out_path: &prov_path,
+    })
+    .unwrap();
+    let content = fs::read_to_string(&prov_path).unwrap();
+    assert!(content.contains("\"v1-dead-pid\""));
+    assert!(content.contains("\"v2-empty-lock\""));
+
+    // 5. Deeply nested JSON in provenance.json must be rejected
+    let deep_path = dir.join("deep.json");
+    fs::write(&deep_path, format!("{}{}", "[".repeat(32), "]".repeat(32))).unwrap();
+    assert!(record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "deep",
+        master_path: &master,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T01:04:00+09:00"),
+        out_path: &deep_path,
+    })
+    .is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -170,7 +170,7 @@ pub fn run_preflight_checks(
         if let Some(min_dpi) = spec.dpi {
             match info.dpi {
                 Some(actual_dpi) => {
-                    let ok = actual_dpi + 1 >= min_dpi;
+                    let ok = actual_dpi >= min_dpi;
                     items.push(CheckItem {
                         name: "dpi".to_string(),
                         passed: ok,
@@ -221,6 +221,7 @@ pub fn run_preflight_checks(
 
     // 3. Rights linkage & third-party asset whitelist verification
     if let Some(rights_rec) = rights {
+        rights_rec.validate()?;
         let id_ok =
             !rights_rec.project_id.is_empty() && rights_rec.project_id == project.project_id;
         items.push(CheckItem {

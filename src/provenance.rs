@@ -1,4 +1,4 @@
-//! Immutable provenance recorder with CoW guard, lockfile concurrency guard, strict JSON schema parser, and atomic rename.
+//! Immutable provenance recorder with CoW guard, stale-reclaiming lockfile, strict depth-capped JSON parser, and atomic rename.
 
 use crate::checks::json_escape;
 use crate::okf::ProjectManifest;
@@ -6,10 +6,14 @@ use crate::rfc3339::{now_rfc3339_utc_offset, parse_rfc3339};
 use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+const MAX_JSON_DEPTH: usize = 16;
 
 pub struct ProvenanceInput<'a> {
     pub project: &'a ProjectManifest,
@@ -51,14 +55,23 @@ impl FileLock {
                 })?;
             }
         }
-        for _ in 0..200 {
+        let pid_banner = format!("pid={}\n", std::process::id());
+        for attempt in 0..200u32 {
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)
             {
-                Ok(_) => return Ok(Self { path: lock_path }),
+                Ok(mut f) => {
+                    let _ = f.write_all(pid_banner.as_bytes());
+                    let _ = f.sync_all();
+                    return Ok(Self { path: lock_path });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if is_stale_lock(&lock_path, attempt) {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
@@ -82,12 +95,72 @@ impl Drop for FileLock {
     }
 }
 
+fn is_stale_lock(lock_path: &Path, attempt: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .unwrap_or_default();
+
+    if age > Duration::from_secs(30) {
+        return true;
+    }
+
+    if let Ok(content) = fs::read_to_string(lock_path) {
+        if let Some(pid_str) = content.trim().strip_prefix("pid=") {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid == std::process::id() {
+                    // Another thread in this process holds the lock; wait briefly.
+                    return false;
+                }
+                // On Linux/procfs, if /proc exists and /proc/<pid> does not, owner process is dead.
+                if Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists() {
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+
+    // Empty or corrupt lock file with no valid live PID: give a brief grace window for in-flight write,
+    // then reclaim so a crashed/orphaned lock never permanently blocks record-provenance.
+    attempt >= 5 && age >= Duration::from_millis(50)
+}
+
+fn validate_out_path_ancestors(out_path: &Path) -> Result<(), String> {
+    let abs = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("failed to determine current directory: {e}"))?
+            .join(out_path)
+    };
+    let mut prefix = PathBuf::new();
+    for comp in abs.components() {
+        prefix.push(comp);
+        if is_symlink(&prefix) {
+            return Err(format!(
+                "Copy-on-Write violation: path component '{}' of --out is a symlink",
+                prefix.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> {
     if input.tag.trim().is_empty() {
         return Err("milestone --tag must not be empty".to_string());
     }
 
-    // Copy-on-Write guard: never write provenance to a symlink or onto master/timelapse files.
+    // Copy-on-Write guard: never write provenance through symlinked parents/targets or onto master/timelapse files.
+    validate_out_path_ancestors(input.out_path)?;
     if is_symlink(input.out_path) {
         return Err(format!(
             "Copy-on-Write violation: --out '{}' is a symlink",
@@ -235,7 +308,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_root(mut self) -> Result<JsonVal, String> {
         self.skip_ws();
-        let val = self.parse_value()?;
+        let val = self.parse_value(0)?;
         self.skip_ws();
         if self.pos != self.bytes.len() {
             return Err("trailing characters after JSON root".to_string());
@@ -243,15 +316,18 @@ impl<'a> JsonParser<'a> {
         Ok(val)
     }
 
-    fn parse_value(&mut self) -> Result<JsonVal, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeds limit".to_string());
+        }
         self.skip_ws();
         let &b = self
             .bytes
             .get(self.pos)
             .ok_or_else(|| "unexpected EOF in JSON".to_string())?;
         match b {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
             b'"' => self.parse_string().map(JsonVal::Str),
             b'-' | b'0'..=b'9' => self.parse_int().map(JsonVal::Int),
             b't' => self.consume_lit(b"true").map(|()| JsonVal::Bool),
@@ -270,7 +346,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonVal, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -286,7 +362,7 @@ impl<'a> JsonParser<'a> {
                 return Err(format!("expected ':' after JSON key '{key}'"));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             if map.insert(key.clone(), val).is_some() {
                 return Err(format!("duplicate JSON key '{key}'"));
             }
@@ -303,7 +379,7 @@ impl<'a> JsonParser<'a> {
         Ok(JsonVal::Object(map))
     }
 
-    fn parse_array(&mut self) -> Result<JsonVal, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -312,7 +388,7 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonVal::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
@@ -368,7 +444,6 @@ impl<'a> JsonParser<'a> {
                 }
                 0x00..=0x1F => return Err("unescaped control character in JSON string".to_string()),
                 _ => {
-                    // Decode UTF-8 char from remaining slice starting at self.pos - 1.
                     let rest = std::str::from_utf8(&self.bytes[self.pos - 1..])
                         .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
                     let ch = rest.chars().next().unwrap();
