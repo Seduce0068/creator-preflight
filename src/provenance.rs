@@ -1,4 +1,4 @@
-//! Immutable provenance recorder with CoW guard, OS advisory file locking (std::fs::File::lock), strict depth-capped JSON parser, and atomic rename.
+//! Immutable provenance recorder with CoW guard, OS advisory file locking (bounded std::fs::File::try_lock), strict depth-capped JSON parser, and atomic rename.
 
 use crate::checks::json_escape;
 use crate::okf::ProjectManifest;
@@ -7,8 +7,110 @@ use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(all(
+        target_os = "android",
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "android",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        compile_error!("O_NOFOLLOW constant is not defined for this Unix target");
+    }
+}
 
 const MAX_JSON_DEPTH: usize = 16;
 
@@ -33,18 +135,55 @@ struct Milestone {
     tool: Option<String>,
 }
 
-/// OS-kernel advisory exclusive lock (`File::lock()` / `flock` on Unix, `LockFileEx` on Windows).
-/// Automatically released by the OS kernel on drop or abrupt crash (SIGKILL), with zero stale-lock
-/// races and zero risk of unlinking another holder's lock file.
+/// OS-kernel advisory exclusive lock acquired via bounded `File::try_lock()` polling
+/// (`flock` on Unix, `LockFileEx` on Windows). Automatically released by the OS kernel
+/// on drop or abrupt crash (SIGKILL), with zero stale-lock preemption or unlink races.
 struct OsFileLock {
     _file: File,
 }
 
+fn lock_path_for(target: &Path) -> PathBuf {
+    let mut lock_os = target.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os)
+}
+
+fn open_lock_file_nofollow(lock_path: &Path) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(o_nofollow_flag());
+    }
+    let file = opts.open(lock_path).map_err(|e| {
+        format!(
+            "failed to open provenance lock '{}': {e}",
+            lock_path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat provenance lock '{}': {e}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Copy-on-Write violation: provenance lock '{}' is not a regular file",
+            lock_path.display()
+        ));
+    }
+    Ok(file)
+}
+
 impl OsFileLock {
     fn acquire(target: &Path) -> Result<Self, String> {
-        let mut lock_os = target.as_os_str().to_os_string();
-        lock_os.push(".lock");
-        let lock_path = PathBuf::from(lock_os);
+        Self::acquire_with_timeout(target, LOCK_WAIT_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(target: &Path, timeout: Duration) -> Result<Self, String> {
+        validate_out_path_ancestors(target)?;
+        let lock_path = lock_path_for(target);
         if is_symlink(&lock_path) {
             return Err(format!(
                 "Copy-on-Write violation: provenance lock path '{}' is a symlink",
@@ -61,25 +200,28 @@ impl OsFileLock {
                 })?;
             }
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                format!(
-                    "failed to open provenance lock '{}': {e}",
-                    lock_path.display()
-                )
-            })?;
-        file.lock().map_err(|e| {
-            format!(
-                "failed to acquire OS lock on '{}': {e}",
-                lock_path.display()
-            )
-        })?;
-        Ok(Self { _file: file })
+        let file = open_lock_file_nofollow(&lock_path)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for OS lock on '{}'",
+                            lock_path.display()
+                        ));
+                    }
+                    thread::sleep(LOCK_POLL_INTERVAL);
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!(
+                        "failed to acquire OS lock on '{}': {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -109,28 +251,8 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
         return Err("milestone --tag must not be empty".to_string());
     }
 
-    // Copy-on-Write guard: never write provenance through symlinked parents/targets or onto master/timelapse files.
-    validate_out_path_ancestors(input.out_path)?;
-    if is_symlink(input.out_path) {
-        return Err(format!(
-            "Copy-on-Write violation: --out '{}' is a symlink",
-            input.out_path.display()
-        ));
-    }
-    if same_file_identity(input.out_path, input.master_path) {
-        return Err(
-            "Copy-on-Write violation: --out resolves to the same file as --master".to_string(),
-        );
-    }
-    if let Some(tp) = input.timelapse_path {
-        if same_file_identity(input.out_path, tp) {
-            return Err(
-                "Copy-on-Write violation: --out resolves to the same file as --timelapse"
-                    .to_string(),
-            );
-        }
-    }
-
+    let lock_path = lock_path_for(input.out_path);
+    validate_cow_paths(input, &lock_path)?;
     let recorded_at = match input.recorded_at_override {
         Some(ts) => {
             let _ = parse_rfc3339(ts)?;
@@ -168,13 +290,8 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
 
     let _lock = OsFileLock::acquire(input.out_path)?;
 
-    // Re-check ancestors & identity under lock before writing.
-    validate_out_path_ancestors(input.out_path)?;
-    if same_file_identity(input.out_path, input.master_path) {
-        return Err(
-            "Copy-on-Write violation: --out resolves to the same file as --master".to_string(),
-        );
-    }
+    // Re-verify ancestors, symlinks, and master/timelapse identity under lock.
+    validate_cow_paths(input, &lock_path)?;
 
     let mut milestones = if input.out_path.exists() {
         let existing = fs::read_to_string(input.out_path).map_err(|e| {
@@ -530,5 +647,79 @@ fn take_opt_str(map: &mut BTreeMap<String, JsonVal>, key: &str) -> Result<Option
         _ => Err(format!(
             "provenance milestone field '{key}' must be a string"
         )),
+    }
+}
+
+fn validate_cow_paths(input: &ProvenanceInput<'_>, lock_path: &Path) -> Result<(), String> {
+    validate_out_path_ancestors(input.out_path)?;
+    if is_symlink(input.out_path) {
+        return Err(format!(
+            "Copy-on-Write violation: --out '{}' is a symlink",
+            input.out_path.display()
+        ));
+    }
+    if same_file_identity(input.out_path, input.master_path)
+        || same_file_identity(lock_path, input.master_path)
+    {
+        return Err(
+            "Copy-on-Write violation: --out or its lock resolves to the same file as --master"
+                .to_string(),
+        );
+    }
+    if let Some(tp) = input.timelapse_path {
+        if same_file_identity(input.out_path, tp) || same_file_identity(lock_path, tp) {
+            return Err(
+                "Copy-on-Write violation: --out or its lock resolves to the same file as --timelapse"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn unit_tmp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "creator-preflight-prov-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_file_nofollow_rejects_symlink_directly() {
+        use std::os::unix::fs::symlink;
+        let dir = unit_tmp_dir("nofollow");
+        let target = dir.join("real.txt");
+        fs::write(&target, b"keep").unwrap();
+        let sym = dir.join("prov.json.lock");
+        symlink(&target, &sym).unwrap();
+
+        let err = open_lock_file_nofollow(&sym).unwrap_err();
+        assert!(err.contains("failed to open provenance lock"));
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_file_lock_times_out_when_live_holder_stalls() {
+        let dir = unit_tmp_dir("timeout");
+        let out_path = dir.join("prov.json");
+        let _held = OsFileLock::acquire(&out_path).unwrap();
+
+        let err = OsFileLock::acquire_with_timeout(&out_path, Duration::from_millis(80))
+            .err()
+            .expect("expected timeout while live lock is held");
+        assert!(err.contains("timed out waiting for OS lock"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
