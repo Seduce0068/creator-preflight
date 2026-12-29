@@ -1,0 +1,310 @@
+//! Zero-dependency binary header & metadata inspector for PNG, JPEG, and PSD files.
+
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Psd,
+}
+
+impl ImageFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+            ImageFormat::Psd => "psd",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageInfo {
+    pub format: ImageFormat,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpi: Option<u32>,
+    pub color_mode: String,
+    pub has_alpha: bool,
+    pub size_bytes: u64,
+    pub metadata_findings: Vec<String>,
+}
+
+pub fn inspect_file(path: &Path) -> Result<ImageInfo, String> {
+    let data = fs::read(path)
+        .map_err(|e| format!("failed to read input file '{}': {e}", path.display()))?;
+    inspect_bytes(&data)
+}
+
+pub fn inspect_bytes(data: &[u8]) -> Result<ImageInfo, String> {
+    if data.is_empty() {
+        return Err("input file is empty (0 bytes)".to_string());
+    }
+    if data.len() >= 8 && &data[..8] == b"\x89PNG\r\n\x1a\n" {
+        inspect_png(data)
+    } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        inspect_jpeg(data)
+    } else if data.len() >= 26 && &data[..4] == b"8BPS" {
+        inspect_psd(data)
+    } else {
+        Err("unsupported or corrupted image header (expected PNG, JPEG, or PSD)".to_string())
+    }
+}
+
+fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
+    let mut pos = 8usize;
+    let mut width_px = 0u32;
+    let mut height_px = 0u32;
+    let mut color_mode = String::new();
+    let mut has_alpha = false;
+    let mut dpi = None;
+    let mut seen_ihdr = false;
+    let mut seen_iend = false;
+    let mut metadata_findings = Vec::new();
+
+    while pos + 12 <= data.len() {
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let chunk_type = &data[pos + 4..pos + 8];
+        let payload_start = pos + 8;
+        let payload_end = payload_start
+            .checked_add(len)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        if payload_end + 4 > data.len() {
+            return Err("truncated PNG chunk".to_string());
+        }
+        let payload = &data[payload_start..payload_end];
+
+        match chunk_type {
+            b"IHDR" => {
+                if payload.len() != 13 {
+                    return Err("invalid PNG IHDR chunk length".to_string());
+                }
+                width_px = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                height_px = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let color_type = payload[9];
+                match color_type {
+                    0 => {
+                        color_mode = "GRAY".to_string();
+                        has_alpha = false;
+                    }
+                    2 => {
+                        color_mode = "RGB".to_string();
+                        has_alpha = false;
+                    }
+                    3 => {
+                        color_mode = "RGB".to_string();
+                        has_alpha = false;
+                    }
+                    4 => {
+                        color_mode = "GRAY".to_string();
+                        has_alpha = true;
+                    }
+                    6 => {
+                        color_mode = "RGB".to_string();
+                        has_alpha = true;
+                    }
+                    _ => return Err(format!("unknown PNG color type {color_type}")),
+                }
+                seen_ihdr = true;
+            }
+            b"tRNS" => {
+                has_alpha = true;
+            }
+            b"pHYs" => {
+                if payload.len() == 9 && payload[8] == 1 {
+                    let ppu_x =
+                        u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    let computed = ((f64::from(ppu_x)) * 0.0254).round() as u32;
+                    if computed > 0 {
+                        dpi = Some(computed);
+                    }
+                }
+            }
+            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => {
+                let tag = String::from_utf8_lossy(chunk_type);
+                if let Some(detail) = scan_sensitive_bytes(payload) {
+                    metadata_findings.push(format!("PNG {tag}: {detail}"));
+                } else {
+                    metadata_findings.push(format!("PNG {tag} metadata chunk present"));
+                }
+            }
+            b"IEND" => {
+                seen_iend = true;
+                break;
+            }
+            _ => {}
+        }
+
+        pos = payload_end + 4;
+    }
+
+    if !seen_ihdr || !seen_iend || width_px == 0 || height_px == 0 {
+        return Err("corrupted PNG structure (missing IHDR or IEND)".to_string());
+    }
+
+    Ok(ImageInfo {
+        format: ImageFormat::Png,
+        width_px,
+        height_px,
+        dpi,
+        color_mode,
+        has_alpha,
+        size_bytes: data.len() as u64,
+        metadata_findings,
+    })
+}
+
+fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
+    let mut pos = 2usize;
+    let mut width_px = 0u32;
+    let mut height_px = 0u32;
+    let mut color_mode = String::new();
+    let mut dpi = None;
+    let mut metadata_findings = Vec::new();
+
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return Err("corrupted JPEG marker stream".to_string());
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            return Err("truncated JPEG segment length".to_string());
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return Err("invalid JPEG segment length".to_string());
+        }
+        let payload = &data[pos + 2..pos + seg_len];
+
+        match marker {
+            0xE0 => {
+                // JFIF APP0
+                if payload.len() >= 12 && &payload[..5] == b"JFIF\0" {
+                    let units = payload[7];
+                    let x_den = u16::from_be_bytes([payload[8], payload[9]]);
+                    if units == 1 && x_den > 0 {
+                        dpi = Some(u32::from(x_den));
+                    } else if units == 2 && x_den > 0 {
+                        dpi = Some((f64::from(x_den) * 2.54).round() as u32);
+                    }
+                }
+            }
+            0xE1 | 0xED | 0xFE => {
+                let label = match marker {
+                    0xE1 => "APP1(EXIF/XMP)",
+                    0xED => "APP13(IPTC)",
+                    _ => "COM",
+                };
+                if let Some(detail) = scan_sensitive_bytes(payload) {
+                    metadata_findings.push(format!("JPEG {label}: {detail}"));
+                } else {
+                    metadata_findings.push(format!("JPEG {label} metadata segment present"));
+                }
+            }
+            0xC0..=0xC2 if payload.len() >= 6 => {
+                height_px = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
+                width_px = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
+                let comps = payload[5];
+                color_mode = match comps {
+                    1 => "GRAY".to_string(),
+                    3 => "RGB".to_string(),
+                    4 => "CMYK".to_string(),
+                    _ => format!("CH{comps}"),
+                };
+            }
+            _ => {}
+        }
+        pos += seg_len;
+    }
+
+    if width_px == 0 || height_px == 0 {
+        return Err("corrupted JPEG (missing SOF dimensions)".to_string());
+    }
+
+    Ok(ImageInfo {
+        format: ImageFormat::Jpeg,
+        width_px,
+        height_px,
+        dpi,
+        color_mode,
+        has_alpha: false,
+        size_bytes: data.len() as u64,
+        metadata_findings,
+    })
+}
+
+fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
+    if data.len() < 26 {
+        return Err("truncated PSD header".to_string());
+    }
+    let version = u16::from_be_bytes([data[4], data[5]]);
+    if version != 1 && version != 2 {
+        return Err(format!("unsupported PSD version {version}"));
+    }
+    let channels = u16::from_be_bytes([data[12], data[13]]);
+    let height_px = u32::from_be_bytes([data[14], data[15], data[16], data[17]]);
+    let width_px = u32::from_be_bytes([data[18], data[19], data[20], data[21]]);
+    let mode = u16::from_be_bytes([data[24], data[25]]);
+
+    let (color_mode, base_channels) = match mode {
+        1 => ("GRAY".to_string(), 1u16),
+        3 => ("RGB".to_string(), 3u16),
+        4 => ("CMYK".to_string(), 4u16),
+        _ => (format!("MODE{mode}"), channels),
+    };
+    let has_alpha = channels > base_channels;
+
+    if width_px == 0 || height_px == 0 {
+        return Err("corrupted PSD dimensions".to_string());
+    }
+
+    let mut metadata_findings = Vec::new();
+    if let Some(detail) = scan_sensitive_bytes(&data[..data.len().min(65536)]) {
+        metadata_findings.push(format!("PSD header/resource: {detail}"));
+    }
+
+    Ok(ImageInfo {
+        format: ImageFormat::Psd,
+        width_px,
+        height_px,
+        dpi: None,
+        color_mode,
+        has_alpha,
+        size_bytes: data.len() as u64,
+        metadata_findings,
+    })
+}
+
+fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let patterns = [
+        ("/home/", "local Linux home path"),
+        ("/Users/", "local macOS user path"),
+        ("C:\\Users\\", "local Windows user path"),
+        ("GPSLatitude", "GPS coordinates"),
+        ("xmp:CreatorTool", "XMP CreatorTool metadata"),
+    ];
+    for (needle, label) in patterns {
+        if text.contains(needle) {
+            return Some(format!("contains {label}"));
+        }
+    }
+    None
+}

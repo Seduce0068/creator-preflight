@@ -1,0 +1,18 @@
+type: AssetWhitelist
+assets:
+  - id: "font-source-han-sans"
+    category: "font"
+    name: "Source Han Sans"
+    license: "SIL OFL 1.1"
+    commercial_ok: true
+    client_delivery_embed_ok: true
+    credit_required: false
+    source_url: "https://github.com/adobe-fonts/source-han-sans"
+  - id: "brush-pack-commercial-01"
+    category: "brush"
+    name: "Sample Brush Pack"
+    license: "Commercial Standard"
+    commercial_ok: true
+    client_delivery_embed_ok: true
+    credit_required: false
+    source_url: "https://example.invalid/brush-license"
