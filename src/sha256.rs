@@ -191,5 +191,15 @@ mod tests {
             sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        let multiblock = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let expected_multi = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1";
+        assert_eq!(sha256_bytes_hex(multiblock), expected_multi);
+
+        // Streaming chunked update across 64-byte block boundaries
+        let mut h = Sha256::new();
+        for chunk in multiblock.chunks(13) {
+            h.update(chunk);
+        }
+        assert_eq!(to_hex(&h.finalize()), expected_multi);
     }
 }

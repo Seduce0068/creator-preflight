@@ -1,8 +1,9 @@
-//! Immutable provenance recorder (appends SHA-256 milestone entries to provenance.json).
+//! Immutable provenance recorder with CoW identity guard, schema validation, and atomic rename.
 
 use crate::checks::json_escape;
 use crate::okf::ProjectManifest;
-use crate::rfc3339::{now_rfc3339_utc_offset, parse_rfc3339_to_epoch};
+use crate::rfc3339::{now_rfc3339_utc_offset, parse_rfc3339};
+use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
 use std::fs;
 use std::path::Path;
@@ -21,9 +22,31 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
     if input.tag.trim().is_empty() {
         return Err("milestone --tag must not be empty".to_string());
     }
+
+    // Copy-on-Write guard: never write provenance to a symlink or onto master/timelapse files.
+    if is_symlink(input.out_path) {
+        return Err(format!(
+            "Copy-on-Write violation: --out '{}' is a symlink",
+            input.out_path.display()
+        ));
+    }
+    if same_file_identity(input.out_path, input.master_path) {
+        return Err(
+            "Copy-on-Write violation: --out resolves to the same file as --master".to_string(),
+        );
+    }
+    if let Some(tp) = input.timelapse_path {
+        if same_file_identity(input.out_path, tp) {
+            return Err(
+                "Copy-on-Write violation: --out resolves to the same file as --timelapse"
+                    .to_string(),
+            );
+        }
+    }
+
     let recorded_at = match input.recorded_at_override {
         Some(ts) => {
-            let _ = parse_rfc3339_to_epoch(ts)?;
+            let _ = parse_rfc3339(ts)?;
             ts.to_string()
         }
         None => now_rfc3339_utc_offset(),
@@ -36,11 +59,12 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
         )
     })?;
 
+    let master_name = safe_display_name(input.master_path);
     let timelapse_entry = match input.timelapse_path {
         Some(tp) => {
             let sha = sha256_file_hex(tp)
                 .map_err(|e| format!("failed to hash timelapse file '{}': {e}", tp.display()))?;
-            Some((tp.display().to_string(), sha))
+            Some((safe_display_name(tp), sha))
         }
         None => None,
     };
@@ -48,7 +72,7 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
     let entry_json = build_entry_json(
         input.tag,
         &recorded_at,
-        &input.master_path.display().to_string(),
+        &master_name,
         &master_sha,
         timelapse_entry.as_ref(),
         input.tool_label,
@@ -61,6 +85,7 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
                 input.out_path.display()
             )
         })?;
+        validate_existing_provenance(&existing, &input.project.project_id)?;
         append_milestone_entry(&existing, &entry_json)?
     } else {
         format!(
@@ -69,24 +94,35 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
         )
     };
 
-    if let Some(parent) = input.out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create parent directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-    fs::write(input.out_path, &final_json).map_err(|e| {
-        format!(
-            "failed to write provenance file '{}': {e}",
-            input.out_path.display()
-        )
-    })?;
-
+    atomic_write_replace(input.out_path, final_json.as_bytes())?;
     Ok(master_sha)
+}
+
+fn safe_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn validate_existing_provenance(existing: &str, expected_project_id: &str) -> Result<(), String> {
+    let trimmed = existing.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("existing --out file is not a valid provenance JSON object".to_string());
+    }
+    if !trimmed.contains("\"schema_version\": 1") {
+        return Err("existing --out file is missing '\"schema_version\": 1'".to_string());
+    }
+    let expected_pid = format!("\"project_id\": \"{}\"", json_escape(expected_project_id));
+    if !trimmed.contains(&expected_pid) {
+        return Err(format!(
+            "existing provenance file project_id does not match '{expected_project_id}'"
+        ));
+    }
+    if !trimmed.contains("\"milestones\": [") {
+        return Err("existing --out file is missing '\"milestones\": ['".to_string());
+    }
+    Ok(())
 }
 
 fn build_entry_json(

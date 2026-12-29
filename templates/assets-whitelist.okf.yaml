@@ -16,3 +16,6 @@ assets:
     client_delivery_embed_ok: true
     credit_required: false
     source_url: "https://example.invalid/brush-license"
+generated:
+  by: "creator-preflight"
+  at: "2026-12-30T01:02:00+09:00"

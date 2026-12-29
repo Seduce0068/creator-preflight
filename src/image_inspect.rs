@@ -1,6 +1,7 @@
-//! Zero-dependency binary header & metadata inspector for PNG, JPEG, and PSD files.
+//! Zero-dependency binary header, CRC-32, EOI, and metadata inspector for PNG, JPEG, and PSD.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +33,41 @@ pub struct ImageInfo {
     pub metadata_findings: Vec<String>,
 }
 
-pub fn inspect_file(path: &Path) -> Result<ImageInfo, String> {
-    let data = fs::read(path)
-        .map_err(|e| format!("failed to read input file '{}': {e}", path.display()))?;
-    inspect_bytes(&data)
+#[derive(Debug)]
+pub enum InspectError {
+    Io(io::Error),
+    Invalid(String),
+}
+
+/// Shared PNG metadata chunk filter used by both inspection and public export stripping.
+pub fn is_png_metadata_chunk(chunk_type: &[u8]) -> bool {
+    matches!(chunk_type, b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME")
+}
+
+/// Shared JPEG metadata marker filter (all APP1..=APP15 and COM; preserves APP0 JFIF).
+pub fn is_jpeg_metadata_marker(marker: u8) -> bool {
+    (0xE1..=0xEF).contains(&marker) || marker == 0xFE
+}
+
+/// Standard IEEE 802.3 CRC-32 for PNG chunk verification.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+pub fn inspect_file(path: &Path) -> Result<ImageInfo, InspectError> {
+    let data = fs::read(path).map_err(InspectError::Io)?;
+    inspect_bytes(&data).map_err(InspectError::Invalid)
 }
 
 pub fn inspect_bytes(data: &[u8]) -> Result<ImageInfo, String> {
@@ -75,6 +107,21 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
         if payload_end + 4 > data.len() {
             return Err("truncated PNG chunk".to_string());
         }
+
+        let stored_crc = u32::from_be_bytes([
+            data[payload_end],
+            data[payload_end + 1],
+            data[payload_end + 2],
+            data[payload_end + 3],
+        ]);
+        let computed_crc = crc32_ieee(&data[pos + 4..payload_end]);
+        if stored_crc != computed_crc {
+            let tag = String::from_utf8_lossy(chunk_type);
+            return Err(format!(
+                "corrupted PNG chunk '{tag}': CRC mismatch (stored={stored_crc:#010x}, computed={computed_crc:#010x})"
+            ));
+        }
+
         let payload = &data[payload_start..payload_end];
 
         match chunk_type {
@@ -90,11 +137,7 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
                         color_mode = "GRAY".to_string();
                         has_alpha = false;
                     }
-                    2 => {
-                        color_mode = "RGB".to_string();
-                        has_alpha = false;
-                    }
-                    3 => {
+                    2 | 3 => {
                         color_mode = "RGB".to_string();
                         has_alpha = false;
                     }
@@ -123,7 +166,7 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
                     }
                 }
             }
-            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => {
+            ct if is_png_metadata_chunk(ct) => {
                 let tag = String::from_utf8_lossy(chunk_type);
                 if let Some(detail) = scan_sensitive_bytes(payload) {
                     metadata_findings.push(format!("PNG {tag}: {detail}"));
@@ -133,6 +176,18 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
             }
             b"IEND" => {
                 seen_iend = true;
+                pos = payload_end + 4;
+                if pos < data.len() {
+                    let trailing = &data[pos..];
+                    if let Some(detail) = scan_sensitive_bytes(trailing) {
+                        metadata_findings.push(format!("PNG trailing bytes after IEND: {detail}"));
+                    } else {
+                        metadata_findings.push(format!(
+                            "PNG trailing bytes after IEND ({} bytes)",
+                            trailing.len()
+                        ));
+                    }
+                }
                 break;
             }
             _ => {}
@@ -163,9 +218,10 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
     let mut height_px = 0u32;
     let mut color_mode = String::new();
     let mut dpi = None;
+    let mut seen_eoi = false;
     let mut metadata_findings = Vec::new();
 
-    while pos + 4 <= data.len() {
+    while pos < data.len() {
         if data[pos] != 0xFF {
             return Err("corrupted JPEG marker stream".to_string());
         }
@@ -173,12 +229,24 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
             pos += 1;
         }
         if pos >= data.len() {
-            break;
+            return Err("truncated JPEG marker".to_string());
         }
         let marker = data[pos];
         pos += 1;
 
-        if marker == 0xD9 || marker == 0xDA {
+        if marker == 0xD9 {
+            seen_eoi = true;
+            if pos < data.len() {
+                let trailing = &data[pos..];
+                if let Some(detail) = scan_sensitive_bytes(trailing) {
+                    metadata_findings.push(format!("JPEG trailing bytes after EOI: {detail}"));
+                } else {
+                    metadata_findings.push(format!(
+                        "JPEG trailing bytes after EOI ({} bytes)",
+                        trailing.len()
+                    ));
+                }
+            }
             break;
         }
         if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
@@ -195,7 +263,6 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
 
         match marker {
             0xE0 => {
-                // JFIF APP0
                 if payload.len() >= 12 && &payload[..5] == b"JFIF\0" {
                     let units = payload[7];
                     let x_den = u16::from_be_bytes([payload[8], payload[9]]);
@@ -204,14 +271,13 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                     } else if units == 2 && x_den > 0 {
                         dpi = Some((f64::from(x_den) * 2.54).round() as u32);
                     }
+                    if payload.len() > 14 {
+                        metadata_findings.push("JPEG APP0 JFIF contains embedded thumbnail".into());
+                    }
                 }
             }
-            0xE1 | 0xED | 0xFE => {
-                let label = match marker {
-                    0xE1 => "APP1(EXIF/XMP)",
-                    0xED => "APP13(IPTC)",
-                    _ => "COM",
-                };
+            m if is_jpeg_metadata_marker(m) => {
+                let label = format!("marker 0x{m:02X}");
                 if let Some(detail) = scan_sensitive_bytes(payload) {
                     metadata_findings.push(format!("JPEG {label}: {detail}"));
                 } else {
@@ -229,13 +295,19 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
                     _ => format!("CH{comps}"),
                 };
             }
+            0xDA => {
+                // Advance past SOS header and scan entropy-coded data until next non-stuffed marker.
+                pos += seg_len;
+                pos = scan_jpeg_entropy_to_marker(data, pos)?;
+                continue;
+            }
             _ => {}
         }
         pos += seg_len;
     }
 
-    if width_px == 0 || height_px == 0 {
-        return Err("corrupted JPEG (missing SOF dimensions)".to_string());
+    if width_px == 0 || height_px == 0 || !seen_eoi {
+        return Err("corrupted or truncated JPEG (missing SOF dimensions or EOI)".to_string());
     }
 
     Ok(ImageInfo {
@@ -248,6 +320,29 @@ fn inspect_jpeg(data: &[u8]) -> Result<ImageInfo, String> {
         size_bytes: data.len() as u64,
         metadata_findings,
     })
+}
+
+/// Scans entropy-coded JPEG stream starting at `pos` until a non-stuffed, non-RST marker `0xFF`.
+pub fn scan_jpeg_entropy_to_marker(data: &[u8], mut pos: usize) -> Result<usize, String> {
+    while pos < data.len() {
+        if data[pos] == 0xFF {
+            let marker_pos = pos;
+            while pos < data.len() && data[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                return Err("truncated JPEG entropy stream".to_string());
+            }
+            let next = data[pos];
+            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                pos += 1;
+                continue;
+            }
+            return Ok(marker_pos);
+        }
+        pos += 1;
+    }
+    Err("truncated JPEG entropy stream (missing EOI)".to_string())
 }
 
 fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
@@ -276,8 +371,8 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
     }
 
     let mut metadata_findings = Vec::new();
-    if let Some(detail) = scan_sensitive_bytes(&data[..data.len().min(65536)]) {
-        metadata_findings.push(format!("PSD header/resource: {detail}"));
+    if let Some(detail) = scan_sensitive_bytes(data) {
+        metadata_findings.push(format!("PSD metadata: {detail}"));
     }
 
     Ok(ImageInfo {
@@ -300,6 +395,7 @@ fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {
         ("C:\\Users\\", "local Windows user path"),
         ("GPSLatitude", "GPS coordinates"),
         ("xmp:CreatorTool", "XMP CreatorTool metadata"),
+        ("http://ns.adobe.com/xap/1.0/", "XMP metadata packet"),
     ];
     for (needle, label) in patterns {
         if text.contains(needle) {

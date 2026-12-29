@@ -1,3 +1,15 @@
+---
+type: Reference
+title: "契約書チェックリスト（Phase 1 自動フラグ観点）"
+tags:
+  - creator-preflight
+  - contract
+  - rights
+generated:
+  by: "creator-preflight"
+  at: "2026-12-30T01:02:00+09:00"
+---
+
 # 契約書チェックリスト（Phase 1 自動フラグ観点）
 
 受託・商業案件の契約書・発注書を受け取った際、制作着手前に必ず確認する最小項目です。

@@ -1,8 +1,9 @@
-//! Embargo & visibility gate for public-sync and public export.
+//! Fail-closed Embargo & visibility gate evaluating both ProjectManifest and optional RightsRecord.
 
 use crate::checks::json_escape;
-use crate::okf::ProjectManifest;
-use crate::rfc3339::{format_epoch_utc, now_epoch_secs, parse_rfc3339_to_epoch};
+use crate::okf::{ProjectManifest, RightsRecord};
+use crate::rfc3339::{format_epoch_utc, now_timestamp, parse_rfc3339, Timestamp};
+use crate::safety::sanitize_human_text;
 
 #[derive(Debug, Clone)]
 pub struct EmbargoVerdict {
@@ -16,15 +17,16 @@ pub struct EmbargoVerdict {
 
 pub fn verify_embargo(
     project: &ProjectManifest,
+    rights: Option<&RightsRecord>,
     now_override: Option<&str>,
 ) -> Result<EmbargoVerdict, String> {
-    let now_epoch = match now_override {
-        Some(ts) => parse_rfc3339_to_epoch(ts)?,
-        None => now_epoch_secs(),
+    let now_ts: Timestamp = match now_override {
+        Some(ts) => parse_rfc3339(ts)?,
+        None => now_timestamp(),
     };
     let checked_at = now_override
         .map(ToString::to_string)
-        .unwrap_or_else(|| format_epoch_utc(now_epoch));
+        .unwrap_or_else(|| format_epoch_utc(now_ts.secs));
 
     if project.visibility != "public" {
         return Ok(EmbargoVerdict {
@@ -40,45 +42,90 @@ pub fn verify_embargo(
         });
     }
 
-    match project.embargo_until.as_deref() {
-        None => Ok(EmbargoVerdict {
-            allowed: true,
-            project_id: project.project_id.clone(),
-            visibility: project.visibility.clone(),
-            embargo_until: None,
-            checked_at,
-            reason: "visibility is 'public' with no embargo".to_string(),
-        }),
-        Some(raw) if raw.eq_ignore_ascii_case("tbd") => Ok(EmbargoVerdict {
+    // Fail-closed: missing project embargo_until is rejected (must explicitly be RFC 3339, "tbd", or "none").
+    let proj_embargo = project.embargo_until.as_deref().ok_or_else(|| {
+        "project manifest missing 'embargo_until' (fail-closed; set RFC 3339 timestamp, 'tbd', or 'none')"
+            .to_string()
+    })?;
+
+    if let Some(deny_reason) = eval_embargo_value("project", proj_embargo, now_ts)? {
+        return Ok(EmbargoVerdict {
             allowed: false,
             project_id: project.project_id.clone(),
             visibility: project.visibility.clone(),
-            embargo_until: Some(raw.to_string()),
+            embargo_until: Some(proj_embargo.to_string()),
             checked_at,
-            reason: "embargo_until is 'tbd' (fail-closed)".to_string(),
-        }),
-        Some(raw) => {
-            let embargo_epoch = parse_rfc3339_to_epoch(raw)?;
-            if now_epoch >= embargo_epoch {
-                Ok(EmbargoVerdict {
-                    allowed: true,
-                    project_id: project.project_id.clone(),
-                    visibility: project.visibility.clone(),
-                    embargo_until: Some(raw.to_string()),
-                    checked_at,
-                    reason: format!("embargo lifted at {raw}"),
-                })
-            } else {
-                Ok(EmbargoVerdict {
+            reason: deny_reason,
+        });
+    }
+
+    // If rights record is provided, enforce project_id match, portfolio_allowed, and rights embargo_until.
+    if let Some(r) = rights {
+        if !r.project_id.is_empty() && r.project_id != project.project_id {
+            return Err(format!(
+                "rights.project_id '{}' does not match project.project_id '{}'",
+                r.project_id, project.project_id
+            ));
+        }
+        if r.portfolio_allowed == Some(false) {
+            return Ok(EmbargoVerdict {
+                allowed: false,
+                project_id: project.project_id.clone(),
+                visibility: project.visibility.clone(),
+                embargo_until: r
+                    .embargo_until
+                    .clone()
+                    .or_else(|| Some(proj_embargo.to_string())),
+                checked_at,
+                reason: "rights record sets portfolio_allowed=false".to_string(),
+            });
+        }
+        if let Some(rights_embargo) = r.embargo_until.as_deref() {
+            if let Some(deny_reason) = eval_embargo_value("rights", rights_embargo, now_ts)? {
+                return Ok(EmbargoVerdict {
                     allowed: false,
                     project_id: project.project_id.clone(),
                     visibility: project.visibility.clone(),
-                    embargo_until: Some(raw.to_string()),
+                    embargo_until: Some(rights_embargo.to_string()),
                     checked_at,
-                    reason: format!("still under embargo until {raw}"),
-                })
+                    reason: deny_reason,
+                });
             }
         }
+    }
+
+    Ok(EmbargoVerdict {
+        allowed: true,
+        project_id: project.project_id.clone(),
+        visibility: project.visibility.clone(),
+        embargo_until: Some(proj_embargo.to_string()),
+        checked_at,
+        reason: if proj_embargo.eq_ignore_ascii_case("none") {
+            "visibility is 'public' and embargo_until is explicitly 'none'".to_string()
+        } else {
+            format!("embargo lifted at {proj_embargo}")
+        },
+    })
+}
+
+fn eval_embargo_value(
+    source: &str,
+    raw: &str,
+    now_ts: Timestamp,
+) -> Result<Option<String>, String> {
+    if raw.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if raw.eq_ignore_ascii_case("tbd") {
+        return Ok(Some(format!(
+            "{source} embargo_until is 'tbd' (fail-closed)"
+        )));
+    }
+    let embargo_ts = parse_rfc3339(raw)?;
+    if now_ts >= embargo_ts {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{source} still under embargo until {raw}")))
     }
 }
 
@@ -86,7 +133,10 @@ pub fn format_embargo_human(v: &EmbargoVerdict) -> String {
     let status = if v.allowed { "ALLOW" } else { "DENY" };
     format!(
         "[{status}] project={} visibility={} checked_at={} reason={}\n",
-        v.project_id, v.visibility, v.checked_at, v.reason
+        sanitize_human_text(&v.project_id),
+        sanitize_human_text(&v.visibility),
+        sanitize_human_text(&v.checked_at),
+        sanitize_human_text(&v.reason)
     )
 }
 

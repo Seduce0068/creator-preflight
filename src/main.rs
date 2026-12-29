@@ -28,6 +28,14 @@ fn main() {
     process::exit(code);
 }
 
+fn next_opt_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    match args.get(*idx) {
+        Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+        _ => Err(format!("option '{flag}' requires a value")),
+    }
+}
+
 fn cmd_check(args: &[String]) -> i32 {
     let mut project_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
@@ -38,39 +46,32 @@ fn cmd_check(args: &[String]) -> i32 {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--input" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    input_path = Some(PathBuf::from(v));
-                }
+        let res: Result<(), String> = match args[i].as_str() {
+            "--input" => next_opt_value(args, &mut i, "--input").map(|v| {
+                input_path = Some(PathBuf::from(v));
+            }),
+            "--deliverable" => next_opt_value(args, &mut i, "--deliverable").map(|v| {
+                deliverable_id = Some(v);
+            }),
+            "--rights" => next_opt_value(args, &mut i, "--rights").map(|v| {
+                rights_path = Some(PathBuf::from(v));
+            }),
+            "--whitelist" => next_opt_value(args, &mut i, "--whitelist").map(|v| {
+                whitelist_path = Some(PathBuf::from(v));
+            }),
+            "--json" => {
+                json = true;
+                Ok(())
             }
-            "--deliverable" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    deliverable_id = Some(v.clone());
-                }
-            }
-            "--rights" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rights_path = Some(PathBuf::from(v));
-                }
-            }
-            "--whitelist" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    whitelist_path = Some(PathBuf::from(v));
-                }
-            }
-            "--json" => json = true,
             arg if !arg.starts_with('-') && project_path.is_none() => {
                 project_path = Some(PathBuf::from(arg));
+                Ok(())
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'");
-                return 2;
-            }
+            other => Err(format!("unexpected argument '{other}'")),
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 2;
         }
         i += 1;
     }
@@ -136,26 +137,32 @@ fn cmd_check(args: &[String]) -> i32 {
 
 fn cmd_verify_embargo(args: &[String]) -> i32 {
     let mut project_path: Option<PathBuf> = None;
+    let mut rights_path: Option<PathBuf> = None;
     let mut now_override: Option<String> = None;
     let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--now" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    now_override = Some(v.clone());
-                }
+        let res: Result<(), String> = match args[i].as_str() {
+            "--rights" => next_opt_value(args, &mut i, "--rights").map(|v| {
+                rights_path = Some(PathBuf::from(v));
+            }),
+            "--now" => next_opt_value(args, &mut i, "--now").map(|v| {
+                now_override = Some(v);
+            }),
+            "--json" => {
+                json = true;
+                Ok(())
             }
-            "--json" => json = true,
             arg if !arg.starts_with('-') && project_path.is_none() => {
                 project_path = Some(PathBuf::from(arg));
+                Ok(())
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'");
-                return 2;
-            }
+            other => Err(format!("unexpected argument '{other}'")),
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 2;
         }
         i += 1;
     }
@@ -172,8 +179,18 @@ fn cmd_verify_embargo(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let rights = match rights_path {
+        Some(p) => match load_rights(&p) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
 
-    match verify_embargo(&project, now_override.as_deref()) {
+    match verify_embargo(&project, rights.as_ref(), now_override.as_deref()) {
         Ok(verdict) => {
             if json {
                 print!("{}", format_embargo_json(&verdict));
@@ -204,40 +221,34 @@ fn cmd_record_provenance(args: &[String]) -> i32 {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--tag" => {
-                i += 1;
-                tag = args.get(i).cloned();
-            }
-            "--master" => {
-                i += 1;
-                master_path = args.get(i).map(PathBuf::from);
-            }
-            "--timelapse" => {
-                i += 1;
-                timelapse_path = args.get(i).map(PathBuf::from);
-            }
-            "--tool" => {
-                i += 1;
-                tool_label = args.get(i).cloned();
-            }
-            "--recorded-at" => {
-                i += 1;
-                recorded_at = args.get(i).cloned();
-            }
-            "--out" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    out_path = PathBuf::from(v);
-                }
-            }
+        let res: Result<(), String> = match args[i].as_str() {
+            "--tag" => next_opt_value(args, &mut i, "--tag").map(|v| {
+                tag = Some(v);
+            }),
+            "--master" => next_opt_value(args, &mut i, "--master").map(|v| {
+                master_path = Some(PathBuf::from(v));
+            }),
+            "--timelapse" => next_opt_value(args, &mut i, "--timelapse").map(|v| {
+                timelapse_path = Some(PathBuf::from(v));
+            }),
+            "--tool" => next_opt_value(args, &mut i, "--tool").map(|v| {
+                tool_label = Some(v);
+            }),
+            "--recorded-at" => next_opt_value(args, &mut i, "--recorded-at").map(|v| {
+                recorded_at = Some(v);
+            }),
+            "--out" => next_opt_value(args, &mut i, "--out").map(|v| {
+                out_path = PathBuf::from(v);
+            }),
             arg if !arg.starts_with('-') && project_path.is_none() => {
                 project_path = Some(PathBuf::from(arg));
+                Ok(())
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'");
-                return 2;
-            }
+            other => Err(format!("unexpected argument '{other}'")),
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 2;
         }
         i += 1;
     }
@@ -287,32 +298,35 @@ fn cmd_record_provenance(args: &[String]) -> i32 {
 
 fn cmd_export_public(args: &[String]) -> i32 {
     let mut project_path: Option<PathBuf> = None;
+    let mut rights_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut now_override: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--input" => {
-                i += 1;
-                input_path = args.get(i).map(PathBuf::from);
-            }
-            "--out-dir" => {
-                i += 1;
-                out_dir = args.get(i).map(PathBuf::from);
-            }
-            "--now" => {
-                i += 1;
-                now_override = args.get(i).cloned();
-            }
+        let res: Result<(), String> = match args[i].as_str() {
+            "--rights" => next_opt_value(args, &mut i, "--rights").map(|v| {
+                rights_path = Some(PathBuf::from(v));
+            }),
+            "--input" => next_opt_value(args, &mut i, "--input").map(|v| {
+                input_path = Some(PathBuf::from(v));
+            }),
+            "--out-dir" => next_opt_value(args, &mut i, "--out-dir").map(|v| {
+                out_dir = Some(PathBuf::from(v));
+            }),
+            "--now" => next_opt_value(args, &mut i, "--now").map(|v| {
+                now_override = Some(v);
+            }),
             arg if !arg.starts_with('-') && project_path.is_none() => {
                 project_path = Some(PathBuf::from(arg));
+                Ok(())
             }
-            other => {
-                eprintln!("error: unexpected argument '{other}'");
-                return 2;
-            }
+            other => Err(format!("unexpected argument '{other}'")),
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 2;
         }
         i += 1;
     }
@@ -332,8 +346,24 @@ fn cmd_export_public(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let rights = match rights_path {
+        Some(p) => match load_rights(&p) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
 
-    match export_public(&project, &input_path, &out_dir, now_override.as_deref()) {
+    match export_public(
+        &project,
+        rights.as_ref(),
+        &input_path,
+        &out_dir,
+        now_override.as_deref(),
+    ) {
         Ok(res) => {
             println!(
                 "[OK] exported {} ({} bytes, stripped {} metadata chunks/segments)",
@@ -356,9 +386,9 @@ fn print_usage() {
          \n\
          USAGE:\n\
            creator-preflight check <project.okf.yaml> --input <file> [--deliverable <id>] [--rights <yaml>] [--whitelist <yaml>] [--json]\n\
-           creator-preflight verify-embargo <project.okf.yaml> [--now <rfc3339>] [--json]\n\
-           creator-preflight record-provenance <project.okf.yaml> --tag <tag> --master <file> [--timelapse <file>] [--tool <name>] [--out <provenance.json>]\n\
-           creator-preflight export-public <project.okf.yaml> --input <file> --out-dir <dir> [--now <rfc3339>]\n\
+           creator-preflight verify-embargo <project.okf.yaml> [--rights <yaml>] [--now <rfc3339>] [--json]\n\
+           creator-preflight record-provenance <project.okf.yaml> --tag <tag> --master <file> [--timelapse <file>] [--tool <name>] [--recorded-at <rfc3339>] [--out <provenance.json>]\n\
+           creator-preflight export-public <project.okf.yaml> --input <file> --out-dir <dir> [--rights <yaml>] [--now <rfc3339>]\n\
          \n\
          EXIT CODES:\n\
            0  PASS / Allowed\n\

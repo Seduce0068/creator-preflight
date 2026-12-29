@@ -1,11 +1,22 @@
-//! Strict RFC 3339 timestamp parser (requires explicit UTC offset, e.g. +09:00 or +00:00).
+//! Strict RFC 3339 timestamp parser (explicit numeric UTC offset, nanosecond precision, zero panics).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Timestamp {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
 /// Parses an RFC 3339 timestamp with explicit numeric offset (`+HH:MM` / `-HH:MM`)
-/// into Unix epoch seconds (UTC). Rejects `Z` suffix and date-only strings per OKF rules.
-pub fn parse_rfc3339_to_epoch(input: &str) -> Result<i64, String> {
+/// into UTC `(secs, nanos)`. Rejects non-ASCII, `Z` suffix, signed digits, and date-only strings.
+pub fn parse_rfc3339(input: &str) -> Result<Timestamp, String> {
     let s = input.trim();
+    if !s.is_ascii() {
+        return Err(format!(
+            "invalid RFC 3339 timestamp '{input}' (must be ASCII)"
+        ));
+    }
     if s.len() < 25 {
         return Err(format!(
             "invalid RFC 3339 timestamp '{input}' (expected YYYY-MM-DDTHH:MM:SS+HH:MM)"
@@ -19,38 +30,37 @@ pub fn parse_rfc3339_to_epoch(input: &str) -> Result<i64, String> {
         return Err(format!("invalid time separator in '{input}'"));
     }
 
-    let year: i64 = s[0..4]
-        .parse()
-        .map_err(|_| format!("invalid year in '{input}'"))?;
-    let month: u32 = s[5..7]
-        .parse()
-        .map_err(|_| format!("invalid month in '{input}'"))?;
-    let day: u32 = s[8..10]
-        .parse()
-        .map_err(|_| format!("invalid day in '{input}'"))?;
-    let hour: u32 = s[11..13]
-        .parse()
-        .map_err(|_| format!("invalid hour in '{input}'"))?;
-    let minute: u32 = s[14..16]
-        .parse()
-        .map_err(|_| format!("invalid minute in '{input}'"))?;
-    let second: u32 = s[17..19]
-        .parse()
-        .map_err(|_| format!("invalid second in '{input}'"))?;
+    let year = parse_u32_digits(&s[0..4], "year", input)? as i64;
+    let month = parse_u32_digits(&s[5..7], "month", input)?;
+    let day = parse_u32_digits(&s[8..10], "day", input)?;
+    let hour = parse_u32_digits(&s[11..13], "hour", input)?;
+    let minute = parse_u32_digits(&s[14..16], "minute", input)?;
+    let second = parse_u32_digits(&s[17..19], "second", input)?;
 
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
         return Err(format!("out-of-range calendar date in '{input}'"));
     }
-    if hour > 23 || minute > 59 || second > 60 {
+    if hour > 23 || minute > 59 || second > 59 {
         return Err(format!("out-of-range clock time in '{input}'"));
     }
 
     let mut rest = &s[19..];
+    let mut nanos: u32 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return Err(format!("empty fractional seconds in '{input}'"));
         }
+        let frac_str = &after_dot[..frac_len];
+        let take = frac_len.min(9);
+        let mut val: u32 = 0;
+        for b in frac_str.as_bytes().iter().take(take) {
+            val = val * 10 + u32::from(b - b'0');
+        }
+        for _ in take..9 {
+            val *= 10;
+        }
+        nanos = val;
         rest = &after_dot[frac_len..];
     }
 
@@ -70,12 +80,8 @@ pub fn parse_rfc3339_to_epoch(input: &str) -> Result<i64, String> {
     if rest.as_bytes()[3] != b':' {
         return Err(format!("invalid UTC offset separator in '{input}'"));
     }
-    let off_h: i64 = rest[1..3]
-        .parse()
-        .map_err(|_| format!("invalid offset hour in '{input}'"))?;
-    let off_m: i64 = rest[4..6]
-        .parse()
-        .map_err(|_| format!("invalid offset minute in '{input}'"))?;
+    let off_h = parse_u32_digits(&rest[1..3], "offset hour", input)? as i64;
+    let off_m = parse_u32_digits(&rest[4..6], "offset minute", input)? as i64;
     if off_h > 23 || off_m > 59 {
         return Err(format!("out-of-range UTC offset in '{input}'"));
     }
@@ -84,18 +90,33 @@ pub fn parse_rfc3339_to_epoch(input: &str) -> Result<i64, String> {
     let local_secs =
         days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
     let offset_secs = sign * (off_h * 3_600 + off_m * 60);
-    Ok(local_secs - offset_secs)
+    Ok(Timestamp {
+        secs: local_secs - offset_secs,
+        nanos,
+    })
 }
 
-pub fn now_epoch_secs() -> i64 {
+fn parse_u32_digits(slice: &str, field: &str, raw: &str) -> Result<u32, String> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {field} in '{raw}'"));
+    }
+    slice
+        .parse::<u32>()
+        .map_err(|_| format!("invalid {field} in '{raw}'"))
+}
+
+pub fn now_timestamp() -> Timestamp {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map(|d| Timestamp {
+            secs: d.as_secs() as i64,
+            nanos: d.subsec_nanos(),
+        })
+        .unwrap_or(Timestamp { secs: 0, nanos: 0 })
 }
 
 pub fn now_rfc3339_utc_offset() -> String {
-    format_epoch_utc(now_epoch_secs())
+    format_epoch_utc(now_timestamp().secs)
 }
 
 pub fn format_epoch_utc(epoch: i64) -> String {
@@ -127,7 +148,6 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-/// Howard Hinnant's civil-from/to-days algorithm (days since 1970-01-01).
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -158,12 +178,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_offsets_and_rejects_z() {
-        let jst = parse_rfc3339_to_epoch("2026-12-30T09:00:00+09:00").unwrap();
-        let utc = parse_rfc3339_to_epoch("2026-12-30T00:00:00+00:00").unwrap();
+    fn parses_offsets_nanos_and_rejects_invalid() {
+        let jst = parse_rfc3339("2026-12-30T09:00:00+09:00").unwrap();
+        let utc = parse_rfc3339("2026-12-30T00:00:00+00:00").unwrap();
         assert_eq!(jst, utc);
-        assert_eq!(format_epoch_utc(utc), "2026-12-30T00:00:00+00:00");
-        assert!(parse_rfc3339_to_epoch("2026-12-30T00:00:00Z").is_err());
-        assert!(parse_rfc3339_to_epoch("2026-12-30").is_err());
+        assert_eq!(format_epoch_utc(utc.secs), "2026-12-30T00:00:00+00:00");
+
+        let sub = parse_rfc3339("2026-12-30T00:00:00.500+00:00").unwrap();
+        assert!(utc < sub);
+
+        assert!(parse_rfc3339("2026-12-30T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-12-30").is_err());
+        assert!(parse_rfc3339("2026-12-30T00:00:あああああああああ").is_err());
+        assert!(parse_rfc3339("+999-12-30T00:00:00+00:00").is_err());
     }
 }

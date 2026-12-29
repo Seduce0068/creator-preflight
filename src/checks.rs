@@ -1,7 +1,9 @@
-//! Deterministic deliverable preflight checks and JSON/human reporting.
+//! Deterministic deliverable preflight checks with clean I/O vs FAIL separation.
 
-use crate::image_inspect::{inspect_file, ImageInfo};
+use crate::image_inspect::{inspect_file, ImageInfo, InspectError};
 use crate::okf::{AssetWhitelist, DeliverableSpec, ProjectManifest, RightsRecord};
+use crate::safety::sanitize_human_text;
+use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -19,6 +21,7 @@ pub struct PreflightReport {
     pub items: Vec<CheckItem>,
 }
 
+/// Runs preflight checks. Returns `Err` only for config/schema/I/O errors (CLI exit 2).
 pub fn run_preflight_checks(
     project: &ProjectManifest,
     input: &Path,
@@ -38,6 +41,17 @@ pub fn run_preflight_checks(
             .first()
             .ok_or_else(|| "project manifest has no deliverables".to_string())?
     };
+
+    // Fail fast with exit 2 on I/O errors (missing/unreadable input file) before allocating memory.
+    let meta = fs::metadata(input)
+        .map_err(|e| format!("failed to stat input file '{}': {e}", input.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "input path '{}' is not a regular file",
+            input.display()
+        ));
+    }
+    let file_size = meta.len();
 
     let mut items = Vec::new();
 
@@ -81,120 +95,146 @@ pub fn run_preflight_checks(
         });
     }
 
-    // 2. Binary image inspection
-    let info: ImageInfo = match inspect_file(input) {
-        Ok(info) => {
-            items.push(CheckItem {
-                name: "file_integrity".to_string(),
-                passed: true,
-                detail: format!(
-                    "valid {} ({}x{}, {}, {} bytes)",
-                    info.format.as_str(),
-                    info.width_px,
-                    info.height_px,
-                    info.color_mode,
-                    info.size_bytes
-                ),
-            });
-            info
-        }
-        Err(err) => {
-            items.push(CheckItem {
-                name: "file_integrity".to_string(),
-                passed: false,
-                detail: err,
-            });
-            return Ok(PreflightReport {
-                passed: false,
-                input_path: input.display().to_string(),
-                deliverable_id: spec.id.clone(),
-                items,
-            });
-        }
-    };
-
-    if let Some(expected_w) = spec.width_px {
-        let ok = info.width_px == expected_w;
-        items.push(CheckItem {
-            name: "width_px".to_string(),
-            passed: ok,
-            detail: format!("actual={} expected={expected_w}", info.width_px),
-        });
-    }
-
-    if let Some(expected_h) = spec.height_px {
-        let ok = info.height_px == expected_h;
-        items.push(CheckItem {
-            name: "height_px".to_string(),
-            passed: ok,
-            detail: format!("actual={} expected={expected_h}", info.height_px),
-        });
-    }
-
-    if let Some(min_dpi) = spec.dpi {
-        match info.dpi {
-            Some(actual_dpi) => {
-                // Allow +/- 1 DPI rounding tolerance for metric pHYs conversion.
-                let ok = actual_dpi + 1 >= min_dpi;
-                items.push(CheckItem {
-                    name: "dpi".to_string(),
-                    passed: ok,
-                    detail: format!("actual={actual_dpi} min_required={min_dpi}"),
-                });
-            }
-            None => {
-                items.push(CheckItem {
-                    name: "dpi".to_string(),
-                    passed: false,
-                    detail: format!("DPI metadata missing (min_required={min_dpi})"),
-                });
-            }
-        }
-    }
-
-    if let Some(expected_mode) = &spec.color_mode {
-        let ok = info.color_mode.eq_ignore_ascii_case(expected_mode);
-        items.push(CheckItem {
-            name: "color_mode".to_string(),
-            passed: ok,
-            detail: format!("actual={} expected={expected_mode}", info.color_mode),
-        });
-    }
-
-    if let Some(req_alpha) = spec.require_alpha {
-        let ok = !req_alpha || info.has_alpha;
-        items.push(CheckItem {
-            name: "alpha_channel".to_string(),
-            passed: ok,
-            detail: format!("has_alpha={} required={req_alpha}", info.has_alpha),
-        });
-    }
-
+    // Check max_size_mb before reading entire file into RAM.
+    let mut size_exceeded = false;
     if let Some(max_mb) = spec.max_size_mb {
         let max_bytes = max_mb.saturating_mul(1024 * 1024);
-        let ok = info.size_bytes <= max_bytes;
+        let ok = file_size <= max_bytes;
+        if !ok {
+            size_exceeded = true;
+        }
         items.push(CheckItem {
             name: "max_size_mb".to_string(),
             passed: ok,
-            detail: format!("actual_bytes={} max_bytes={max_bytes}", info.size_bytes),
+            detail: format!("actual_bytes={file_size} max_bytes={max_bytes}"),
         });
     }
 
-    if spec.strip_metadata {
-        let ok = info.metadata_findings.is_empty();
+    // 2. Binary image inspection (skip full read if file exceeds max_size_mb)
+    if !size_exceeded {
+        let info: ImageInfo = match inspect_file(input) {
+            Ok(info) => {
+                items.push(CheckItem {
+                    name: "file_integrity".to_string(),
+                    passed: true,
+                    detail: format!(
+                        "valid {} ({}x{}, {}, {} bytes)",
+                        info.format.as_str(),
+                        info.width_px,
+                        info.height_px,
+                        info.color_mode,
+                        info.size_bytes
+                    ),
+                });
+                info
+            }
+            Err(InspectError::Io(e)) => {
+                return Err(format!(
+                    "failed to read input file '{}': {e}",
+                    input.display()
+                ));
+            }
+            Err(InspectError::Invalid(err)) => {
+                items.push(CheckItem {
+                    name: "file_integrity".to_string(),
+                    passed: false,
+                    detail: err,
+                });
+                return Ok(PreflightReport {
+                    passed: false,
+                    input_path: input.display().to_string(),
+                    deliverable_id: spec.id.clone(),
+                    items,
+                });
+            }
+        };
+
+        if let Some(expected_w) = spec.width_px {
+            let ok = info.width_px == expected_w;
+            items.push(CheckItem {
+                name: "width_px".to_string(),
+                passed: ok,
+                detail: format!("actual={} expected={expected_w}", info.width_px),
+            });
+        }
+
+        if let Some(expected_h) = spec.height_px {
+            let ok = info.height_px == expected_h;
+            items.push(CheckItem {
+                name: "height_px".to_string(),
+                passed: ok,
+                detail: format!("actual={} expected={expected_h}", info.height_px),
+            });
+        }
+
+        if let Some(min_dpi) = spec.dpi {
+            match info.dpi {
+                Some(actual_dpi) => {
+                    let ok = actual_dpi + 1 >= min_dpi;
+                    items.push(CheckItem {
+                        name: "dpi".to_string(),
+                        passed: ok,
+                        detail: format!("actual={actual_dpi} min_required={min_dpi}"),
+                    });
+                }
+                None => {
+                    items.push(CheckItem {
+                        name: "dpi".to_string(),
+                        passed: false,
+                        detail: format!("DPI metadata missing (min_required={min_dpi})"),
+                    });
+                }
+            }
+        }
+
+        if let Some(expected_mode) = &spec.color_mode {
+            let ok = info.color_mode.eq_ignore_ascii_case(expected_mode);
+            items.push(CheckItem {
+                name: "color_mode".to_string(),
+                passed: ok,
+                detail: format!("actual={} expected={expected_mode}", info.color_mode),
+            });
+        }
+
+        if let Some(req_alpha) = spec.require_alpha {
+            let ok = !req_alpha || info.has_alpha;
+            items.push(CheckItem {
+                name: "alpha_channel".to_string(),
+                passed: ok,
+                detail: format!("has_alpha={} required={req_alpha}", info.has_alpha),
+            });
+        }
+
+        if spec.strip_metadata {
+            let ok = info.metadata_findings.is_empty();
+            items.push(CheckItem {
+                name: "metadata_hygiene".to_string(),
+                passed: ok,
+                detail: if ok {
+                    "no EXIF/XMP/text/trailing metadata detected".to_string()
+                } else {
+                    info.metadata_findings.join("; ")
+                },
+            });
+        }
+    }
+
+    // 3. Rights linkage & third-party asset whitelist verification
+    if let Some(rights_rec) = rights {
+        let id_ok = rights_rec.project_id.is_empty() || rights_rec.project_id == project.project_id;
         items.push(CheckItem {
-            name: "metadata_hygiene".to_string(),
-            passed: ok,
-            detail: if ok {
-                "no EXIF/XMP/text metadata chunks detected".to_string()
+            name: "rights_project_link".to_string(),
+            passed: id_ok,
+            detail: if id_ok {
+                format!("rights.project_id matches '{}'", project.project_id)
             } else {
-                info.metadata_findings.join("; ")
+                format!(
+                    "rights.project_id '{}' does not match project.project_id '{}'",
+                    rights_rec.project_id, project.project_id
+                )
             },
         });
-    }
 
-    // 3. Third-party asset whitelist verification
-    if let Some(rights_rec) = rights {
         match whitelist {
             Some(wl) => {
                 let mut failures = Vec::new();
@@ -203,6 +243,11 @@ pub fn run_preflight_checks(
                         None => failures.push(format!("unregistered asset '{asset_id}'")),
                         Some(entry) if !entry.commercial_ok => {
                             failures.push(format!("asset '{asset_id}' has commercial_ok=false"));
+                        }
+                        Some(entry) if !entry.client_delivery_embed_ok => {
+                            failures.push(format!(
+                                "asset '{asset_id}' has client_delivery_embed_ok=false"
+                            ));
                         }
                         Some(_) => {}
                     }
@@ -249,11 +294,16 @@ pub fn format_report_human(report: &PreflightReport) -> String {
     let verdict = if report.passed { "PASS" } else { "FAIL" };
     out.push_str(&format!(
         "[{verdict}] deliverable={} input={}\n",
-        report.deliverable_id, report.input_path
+        sanitize_human_text(&report.deliverable_id),
+        sanitize_human_text(&report.input_path)
     ));
     for item in &report.items {
         let mark = if item.passed { "OK" } else { "NG" };
-        out.push_str(&format!("  - [{mark}] {}: {}\n", item.name, item.detail));
+        out.push_str(&format!(
+            "  - [{mark}] {}: {}\n",
+            sanitize_human_text(&item.name),
+            sanitize_human_text(&item.detail)
+        ));
     }
     out
 }

@@ -5,4 +5,5 @@ pub mod image_inspect;
 pub mod okf;
 pub mod provenance;
 pub mod rfc3339;
+pub mod safety;
 pub mod sha256;
