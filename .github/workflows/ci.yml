@@ -28,3 +28,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Cross-target clippy (aarch64-unknown-linux-gnu)
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          cargo clippy --lib --target aarch64-unknown-linux-gnu -- -D warnings

@@ -1116,6 +1116,20 @@ fn regression_psd_strict_structure_and_lock_hardening() {
     fs::write(&short_resinfo_path, &short_resinfo_psd).unwrap();
     assert!(inspect_file(&short_resinfo_path).is_err());
 
+    // 2b. Overlong (>16 bytes) 0x03ED ResolutionInfo must also be rejected.
+    let mut long_resinfo_psd = no_res_len_psd.clone();
+    let mut long_res = Vec::new();
+    long_res.extend_from_slice(b"8BIM");
+    long_res.extend_from_slice(&0x03EDu16.to_be_bytes());
+    long_res.extend_from_slice(&0u16.to_be_bytes());
+    long_res.extend_from_slice(&20u32.to_be_bytes());
+    long_res.extend_from_slice(&[0u8; 20]);
+    long_resinfo_psd.extend_from_slice(&(long_res.len() as u32).to_be_bytes());
+    long_resinfo_psd.extend_from_slice(&long_res);
+    let long_resinfo_path = dir.join("long_03ed.psd");
+    fs::write(&long_resinfo_path, &long_resinfo_psd).unwrap();
+    assert!(inspect_file(&long_resinfo_path).is_err());
+
     // 3. Symlinked .lock path must be rejected (O_NOFOLLOW + symlink guard).
     #[cfg(unix)]
     {
