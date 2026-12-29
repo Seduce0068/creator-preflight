@@ -406,38 +406,34 @@ fn inspect_psd(data: &[u8]) -> Result<ImageInfo, String> {
     let mut dpi = None;
     let mut metadata_findings = Vec::new();
 
-    // Parse PSD Color Mode Data section + Image Resources (8BIM) section when present.
-    if data.len() > 26 {
-        if data.len() < 30 {
-            return Err("truncated PSD color mode data length".to_string());
-        }
-        let color_len = u32::from_be_bytes([data[26], data[27], data[28], data[29]]) as usize;
-        let res_len_pos = 30usize
-            .checked_add(color_len)
-            .ok_or_else(|| "PSD color mode data length overflow".to_string())?;
-        if res_len_pos > data.len() {
-            return Err("truncated PSD color mode data".to_string());
-        }
-        if res_len_pos < data.len() {
-            if res_len_pos + 4 > data.len() {
-                return Err("truncated PSD image resources length".to_string());
-            }
-            let res_len = u32::from_be_bytes([
-                data[res_len_pos],
-                data[res_len_pos + 1],
-                data[res_len_pos + 2],
-                data[res_len_pos + 3],
-            ]) as usize;
-            let res_start = res_len_pos + 4;
-            let res_end = res_start
-                .checked_add(res_len)
-                .ok_or_else(|| "PSD image resources length overflow".to_string())?;
-            if res_end > data.len() {
-                return Err("truncated PSD image resources section".to_string());
-            }
-            parse_psd_image_resources(&data[res_start..res_end], &mut dpi, &mut metadata_findings)?;
-        }
+    // Require Color Mode Data length + Image Resources (8BIM) length fields.
+    if data.len() < 30 {
+        return Err("truncated PSD color mode data length".to_string());
     }
+    let color_len = u32::from_be_bytes([data[26], data[27], data[28], data[29]]) as usize;
+    let res_len_pos = 30usize
+        .checked_add(color_len)
+        .ok_or_else(|| "PSD color mode data length overflow".to_string())?;
+    if res_len_pos > data.len() {
+        return Err("truncated PSD color mode data".to_string());
+    }
+    if res_len_pos + 4 > data.len() {
+        return Err("truncated PSD image resources length".to_string());
+    }
+    let res_len = u32::from_be_bytes([
+        data[res_len_pos],
+        data[res_len_pos + 1],
+        data[res_len_pos + 2],
+        data[res_len_pos + 3],
+    ]) as usize;
+    let res_start = res_len_pos + 4;
+    let res_end = res_start
+        .checked_add(res_len)
+        .ok_or_else(|| "PSD image resources length overflow".to_string())?;
+    if res_end > data.len() {
+        return Err("truncated PSD image resources section".to_string());
+    }
+    parse_psd_image_resources(&data[res_start..res_end], &mut dpi, &mut metadata_findings)?;
 
     if let Some(detail) = scan_sensitive_bytes(data) {
         metadata_findings.push(format!("PSD metadata: {detail}"));
@@ -494,8 +490,11 @@ fn parse_psd_image_resources(
         let block = &res[pos..block_end];
         match res_id {
             0x03ED => {
-                if block.len() < 6 {
-                    return Err("truncated PSD 8BIM 0x03ED ResolutionInfo block".to_string());
+                if block.len() != 16 {
+                    return Err(
+                        "invalid PSD 8BIM 0x03ED ResolutionInfo length (expected 16 bytes)"
+                            .to_string(),
+                    );
                 }
                 let hres_fixed = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
                 let hres_unit = u16::from_be_bytes([block[4], block[5]]);

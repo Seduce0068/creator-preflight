@@ -1075,3 +1075,88 @@ fn regression_os_lock_psd_units_and_boundaries() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn regression_psd_strict_structure_and_lock_hardening() {
+    let dir = temp_dir("psd-strict-lock");
+
+    // 1. Header-only 26-byte PSD and color-mode-only 30-byte PSD must be rejected.
+    let mut header_only_psd = Vec::new();
+    header_only_psd.extend_from_slice(b"8BPS");
+    header_only_psd.extend_from_slice(&1u16.to_be_bytes());
+    header_only_psd.extend_from_slice(&[0u8; 6]);
+    header_only_psd.extend_from_slice(&4u16.to_be_bytes());
+    header_only_psd.extend_from_slice(&100u32.to_be_bytes());
+    header_only_psd.extend_from_slice(&100u32.to_be_bytes());
+    header_only_psd.extend_from_slice(&8u16.to_be_bytes());
+    header_only_psd.extend_from_slice(&3u16.to_be_bytes());
+    let header_only_path = dir.join("header_only.psd");
+    fs::write(&header_only_path, &header_only_psd).unwrap();
+    assert!(inspect_file(&header_only_path).is_err());
+
+    let mut no_res_len_psd = header_only_psd.clone();
+    no_res_len_psd.extend_from_slice(&0u32.to_be_bytes()); // color mode len = 0, missing image-resources len
+    let no_res_len_path = dir.join("no_res_len.psd");
+    fs::write(&no_res_len_path, &no_res_len_psd).unwrap();
+    assert!(inspect_file(&no_res_len_path).is_err());
+
+    // 2. 0x03ED ResolutionInfo shorter than 16 bytes (e.g. 8 bytes) must be rejected.
+    let mut short_resinfo_psd = no_res_len_psd.clone();
+    let mut res = Vec::new();
+    res.extend_from_slice(b"8BIM");
+    res.extend_from_slice(&0x03EDu16.to_be_bytes());
+    res.extend_from_slice(&0u16.to_be_bytes());
+    res.extend_from_slice(&8u32.to_be_bytes());
+    res.extend_from_slice(&(300u32 << 16).to_be_bytes());
+    res.extend_from_slice(&1u16.to_be_bytes());
+    res.extend_from_slice(&1u16.to_be_bytes());
+    short_resinfo_psd.extend_from_slice(&(res.len() as u32).to_be_bytes());
+    short_resinfo_psd.extend_from_slice(&res);
+    let short_resinfo_path = dir.join("short_03ed.psd");
+    fs::write(&short_resinfo_path, &short_resinfo_psd).unwrap();
+    assert!(inspect_file(&short_resinfo_path).is_err());
+
+    // 3. Symlinked .lock path must be rejected (O_NOFOLLOW + symlink guard).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let master = dir.join("master.png");
+        fs::write(
+            &master,
+            build_synthetic_png(64, 64, 6, Some(300), None, false, None),
+        )
+        .unwrap();
+        let real_target = dir.join("real_target.txt");
+        fs::write(&real_target, b"untouched").unwrap();
+        let out_json = dir.join("prov.json");
+        let lock_symlink = dir.join("prov.json.lock");
+        symlink(&real_target, &lock_symlink).unwrap();
+
+        let project = parse_project(
+            r#"
+type: Project
+project_id: "proj-lock-sym"
+title: "Lock Symlink Test"
+client: "Client"
+status: "wip"
+visibility: "private"
+embargo_until: "none"
+"#,
+        )
+        .unwrap();
+        let err = record_provenance(&ProvenanceInput {
+            project: &project,
+            tag: "rough",
+            master_path: &master,
+            timelapse_path: None,
+            tool_label: None,
+            recorded_at_override: Some("2026-12-30T02:30:00+09:00"),
+            out_path: &out_json,
+        })
+        .unwrap_err();
+        assert!(err.contains("symlink"));
+        assert_eq!(fs::read(&real_target).unwrap(), b"untouched");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

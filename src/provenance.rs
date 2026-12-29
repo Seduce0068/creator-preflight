@@ -7,8 +7,27 @@ use crate::safety::{atomic_write_replace, is_symlink, same_file_identity};
 use crate::sha256::sha256_file_hex;
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
 
 const MAX_JSON_DEPTH: usize = 16;
 
@@ -42,6 +61,7 @@ struct OsFileLock {
 
 impl OsFileLock {
     fn acquire(target: &Path) -> Result<Self, String> {
+        validate_out_path_ancestors(target)?;
         let mut lock_os = target.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
@@ -61,25 +81,57 @@ impl OsFileLock {
                 })?;
             }
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                format!(
-                    "failed to open provenance lock '{}': {e}",
-                    lock_path.display()
-                )
-            })?;
-        file.lock().map_err(|e| {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
             format!(
-                "failed to acquire OS lock on '{}': {e}",
+                "failed to open provenance lock '{}': {e}",
                 lock_path.display()
             )
         })?;
-        Ok(Self { _file: file })
+        let meta = file.metadata().map_err(|e| {
+            format!(
+                "failed to stat provenance lock '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Copy-on-Write violation: provenance lock '{}' is not a regular file",
+                lock_path.display()
+            ));
+        }
+        let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for OS lock on '{}'",
+                            lock_path.display()
+                        ));
+                    }
+                    thread::sleep(LOCK_POLL_INTERVAL);
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!(
+                        "failed to acquire OS lock on '{}': {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -174,6 +226,20 @@ pub fn record_provenance(input: &ProvenanceInput<'_>) -> Result<String, String> 
         return Err(
             "Copy-on-Write violation: --out resolves to the same file as --master".to_string(),
         );
+    }
+    if is_symlink(input.out_path) {
+        return Err(format!(
+            "Copy-on-Write violation: --out '{}' is a symlink",
+            input.out_path.display()
+        ));
+    }
+    if let Some(tp) = input.timelapse_path {
+        if same_file_identity(input.out_path, tp) {
+            return Err(
+                "Copy-on-Write violation: --out resolves to the same file as --timelapse"
+                    .to_string(),
+            );
+        }
     }
 
     let mut milestones = if input.out_path.exists() {
