@@ -40,3 +40,9 @@ jobs:
           cargo clippy --lib --target wasm32-unknown-unknown --locked -- -D warnings
           cargo build --lib --release --target wasm32-unknown-unknown --locked
           test -s target/wasm32-unknown-unknown/release/creator_preflight.wasm
+          for sym in cpf_alloc cpf_dealloc cpf_inspect_bytes cpf_result_ptr cpf_result_len; do
+            grep -aqF "$sym" target/wasm32-unknown-unknown/release/creator_preflight.wasm || {
+              echo "error: missing expected wasm export '$sym'" >&2
+              exit 1
+            }
+          done
