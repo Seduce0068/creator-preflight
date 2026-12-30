@@ -1,7 +1,7 @@
 ---
 type: Guide
-title: "creator-preflight integrations (public-sync / policy-guard / desktop launchers)"
-description: "Drop-in integration patterns for embargo-gated publishing, Copy-on-Write master protection, and non-terminal drag-and-drop checks."
+title: "creator-preflight integrations (macOS / Windows / iPadOS・iOS / public-sync / policy-guard)"
+description: "Drop-in integration patterns for creator environments (macOS, Windows, iPadOS/iOS), embargo-gated publishing, and Copy-on-Write master protection."
 tags:
   - creator-preflight
   - public-sync
@@ -9,20 +9,62 @@ tags:
   - git-lfs
 generated:
   by: "gemini"
-  at: "2026-12-30T13:45:00+09:00"
+  at: "2026-12-30T16:18:00+09:00"
 status: "active"
 ---
 
-## 1. インストール（PATH 配置）
+## 1. インストール（プラットフォーム別）
 
-```sh
-cargo install --path .
-```
+GitHub Releases の配布アーカイブ（すべて `creator-preflight-<target>/` フォルダ入り、`SHA256SUMS.txt` で検証可）を展開し、常設の `PATH` 配下に配置します。
+
+- **macOS（Apple Silicon）**: `creator-preflight-aarch64-apple-darwin.tar.gz`
+- **macOS（Intel）**: `creator-preflight-x86_64-apple-darwin.tar.gz`
+  - 署名なしバイナリの初回起動時に Gatekeeper にブロックされる場合は、展開先で `xattr -d com.apple.quarantine creator-preflight` を実行します。
+- **Windows（x64）**: `creator-preflight-x86_64-pc-windows-msvc.zip`
+  - `C:\Tools\creator-preflight\` 等に展開し、ユーザー環境変数 `PATH` に追加します。
+- **Linux（x86_64 / aarch64）**: `creator-preflight-{x86_64,aarch64}-unknown-linux-gnu.tar.gz`
+- **ソースビルド**: `cargo install --path . --locked`
 
 デスクトップの右クリックメニューやショートカットは最小限の `PATH` で起動することが多いため、
-`creator-preflight` バイナリを `/usr/local/bin`・`~/.cargo/bin` 等の常設パスに配置してください。
+`creator-preflight` バイナリを `/usr/local/bin`・`~/.cargo/bin`・`C:\Tools\creator-preflight` 等の常設パスに配置してください。
 
-## 2. `public-sync` Embargo ゲート
+## 2. 脱ターミナルのワンクリック実行（macOS / Windows / iPadOS・iOS）
+
+`creator-preflight init` が生成するラッパーは複数ファイルのドラッグ＆ドロップに対応し、
+全ファイルを検品したうえで最大の終了コード（`0`/`1`/`2`）を返します。
+
+### macOS（Finder クイックアクション / Automator）
+
+1. **Automator** を起動し、新規ドキュメントで **クイックアクション** を選択します。
+2. ワークフローが受け取る項目を「**イメージファイル**」（または「ファイルまたはフォルダ」）、検索対象を「**Finder**」にします。
+3. 「**シェルスクリプトを実行**」アクションを追加し、入力の引き渡し方法を「**引数として**」にして以下を貼り付けます。
+
+```sh
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+/path/to/project/scripts/check-delivery.sh "$@"
+```
+
+4. 名前（例: `creator-preflight で検品`）を付けて保存すると、Finder の右クリック → **クイックアクション** から複数ファイルを一括検品できます。
+
+### Windows（ドラッグ＆ドロップ / 「送る」メニュー）
+
+- **送る（SendTo）登録**: `Win + R` → `shell:sendto` を開き、`scripts/check-delivery.ps1` を起動するショートカットを配置します。
+- **ショートカットのリンク先**:
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\project\scripts\check-delivery.ps1"
+```
+
+- 複数の PNG / JPEG / PSD をショートカットへドラッグ＆ドロップするか、右クリック → **送る** から即座に検品できます。
+
+### iPadOS / iOS（Procreate / CLIP STUDIO PAINT 向け導線）
+
+iPadOS / iOS では署名なし CLI バイナリを直接実行できないため、以下の 2 導線を推奨します。
+
+1. **クラウド同期フォルダ連携（今すぐ運用可能）**: Procreate や CLIP STUDIO PAINT から iCloud Drive / OneDrive / Dropbox の案件フォルダ（`deliverables/`）へ書き出し、同じフォルダを同期している Mac / Windows 側で `creator-preflight check` を実行します。
+2. **ローカル完結 Wasm 版（Safari 対応・サーバー送信ゼロ）**: コアライブラリ（`creator_preflight`）は外部依存ゼロの純粋 Rust で、`wasm32-unknown-unknown` ターゲットでのビルドを CI で継続検証しています。iPad / iPhone の Safari 上でファイルを選ぶだけで外部送信なし（NDA 安全）に検品できる薄い静的 Web UI を Phase 3 で追加予定です。
+
+## 3. `public-sync` Embargo ゲート
 
 公開同期パイプラインで各案件ディレクトリを同期する直前に、`creator-preflight verify-embargo` を直接呼び出します。
 終了コード `0` 以外（未解禁・`nda_private`・`portfolio_only`・スキーマ欠落）の案件は同期対象から物理的に除外してください。
@@ -38,7 +80,7 @@ for dir in projects/*/; do
 done
 ```
 
-## 3. `policy-guard` 連携案（原本不変 & 対外送信保護）
+## 4. `policy-guard` 連携案（原本不変 & 対外送信保護）
 
 `policy-guard` 側の Lean 4 定理セット（形式検証済み）を変更する場合は、`lake build --wfail` および
 `CheckAxioms.lean` / `CheckPropertiesAxioms.lean` の全証明検証を必須とします。
@@ -50,17 +92,9 @@ done
 2. **未検品ファイルの対外送信保護**: メール添付・Drive 共有・外部アップロード等の対外送信前に
    `creator-preflight check` の終了コード `0` 証跡がない場合は `forceAsk` または `deny`。
 
-## 4. 脱ターミナルのワンクリック実行（Phase 2）
-
-`creator-preflight init` が生成するラッパーは複数ファイルのドラッグ＆ドロップに対応し、
-全ファイルを検品したうえで最大の終了コード（`0`/`1`/`2`）を返します。
-
-- **Linux / macOS**: `scripts/check-delivery.sh <file> [more-files...]`
-- **Windows（ショートカット / 送るフォルダ）**:
-  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\project\scripts\check-delivery.ps1"`
-
 ## 5. 次の拡張候補（Phase 3）
 
+- **iPadOS / iOS ローカル完結 Wasm UI**: サーバー送信ゼロのブラウザ検品フロントエンド。
 - **画像ピクセル処理（オプトイン feature `image-ops`）**: ゼロ依存コアを維持しつつ、`--max-px` リサイズ・
   `--watermark` 透かし合成・孤立ゴミピクセル検出を追加。
 - **常駐ランナー連携**: 書き出しフォルダ監視 → `record-provenance` 自動追記・`check` 自動実行 →
