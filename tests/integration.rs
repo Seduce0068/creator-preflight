@@ -1454,3 +1454,64 @@ fn regression_init_review_fixes_roundtrip_symlink_public_ctrl_and_wrapper() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn regression_init_visibility_rights_and_enotdir() {
+    use creator_preflight::init::{init_project, InitInput};
+    use creator_preflight::okf::load_rights;
+
+    let root = temp_dir("init-vis-enotdir");
+
+    // 1. portfolio_only sets portfolio_allowed: true.
+    let port_dir = root.join("portfolio-only");
+    init_project(&InitInput {
+        target_dir: &port_dir,
+        project_id: "p-port",
+        title: "Portfolio Work",
+        client: "Client A",
+        visibility: "portfolio_only",
+        embargo_until: "none",
+        generated_at_override: Some("2026-12-30T15:00:00+09:00"),
+    })
+    .unwrap();
+    let port_rights = load_rights(&port_dir.join("meta/rights.okf.yaml")).unwrap();
+    assert_eq!(port_rights.portfolio_allowed, Some(true));
+
+    // 2. nda_private sets portfolio_allowed: false.
+    let nda_dir = root.join("nda-private");
+    init_project(&InitInput {
+        target_dir: &nda_dir,
+        project_id: "p-nda",
+        title: "NDA Work",
+        client: "Client B",
+        visibility: "nda_private",
+        embargo_until: "none",
+        generated_at_override: Some("2026-12-30T15:00:00+09:00"),
+    })
+    .unwrap();
+    let nda_rights = load_rights(&nda_dir.join("meta/rights.okf.yaml")).unwrap();
+    assert_eq!(nda_rights.portfolio_allowed, Some(false));
+
+    // 3. Non-NotFound symlink_metadata error arm (ENOTDIR on Unix when an ancestor is a regular file).
+    #[cfg(unix)]
+    {
+        let blocker = root.join("regular-file");
+        fs::write(&blocker, b"data").unwrap();
+        let err = init_project(&InitInput {
+            target_dir: &blocker.join("child"),
+            project_id: "p-enotdir",
+            title: "T",
+            client: "C",
+            visibility: "nda_private",
+            embargo_until: "none",
+            generated_at_override: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("failed to inspect path component"),
+            "unexpected error: {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
