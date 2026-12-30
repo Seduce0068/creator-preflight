@@ -23,6 +23,7 @@ GitHub Releases の配布アーカイブ（すべて `creator-preflight-<target>
 - **Windows（x64）**: `creator-preflight-x86_64-pc-windows-msvc.zip`
   - `C:\Tools\creator-preflight\` 等に展開し、ユーザー環境変数 `PATH` に追加します。
 - **Linux（x86_64 / aarch64）**: `creator-preflight-{x86_64,aarch64}-unknown-linux-gnu.tar.gz`
+- **Wasm（iPadOS / iOS Safari ローカル完結）**: `creator-preflight-wasm32-unknown-unknown.tar.gz`（`creator_preflight.wasm` と `wasm-safari-guide.md` を同梱）
 - **ソースビルド**: `cargo install --path . --locked`
 
 デスクトップの右クリックメニューやショートカットは最小限の `PATH` で起動することが多いため、
