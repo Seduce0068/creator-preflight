@@ -32,10 +32,13 @@ creator-preflight record-provenance templates/project.okf.yaml \
   --out provenance.json
 
 # 4. 公開用書き出し（Embargo・Rights 通過時のみ PNG/JPEG の EXIF/XMP/tEXt/tIME/末尾トレーラ等を剥離して別フォルダへ出力）
+#    --json を付けると成功時に stdout へ検証レポート JSON（output_path / input_bytes / output_bytes / removed_chunks / input_sha256 / output_sha256）を出力
+#    エラー時は他サブコマンド（check / verify-embargo / init）と同様、終了コード 1/2・stdout 空・stderr 平文
 creator-preflight export-public templates/project.okf.yaml \
   --rights templates/rights.okf.yaml \
   --input dist/clienta_kv_v1.png \
-  --out-dir public/
+  --out-dir public/ \
+  --json
 ```
 
 ## 同梱テンプレート（`templates/`）
