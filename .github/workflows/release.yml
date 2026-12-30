@@ -87,7 +87,7 @@ jobs:
           mkdir -p "$OUT"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$OUT/"
           cp README.md LICENSE "$OUT/"
-          if [ "${{ matrix.is_lib }}" = "true" ]; then
+          if [ "${{ matrix.target }}" = "wasm32-unknown-unknown" ]; then
             cp docs/wasm-safari-guide.md "$OUT/"
           fi
           if [ "${{ runner.os }}" = "Windows" ]; then
