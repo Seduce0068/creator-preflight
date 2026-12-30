@@ -1579,7 +1579,7 @@ fn export_public_json_reports_digests_and_counts() {
     assert!(stdout.contains(&format!("\"output_sha256\": \"{out_hex}\"")));
     assert_ne!(in_hex, out_hex);
 
-    // Error contract matches check/verify-embargo/init: exit != 0, empty stdout, plain text stderr.
+    // export-public error contract: exit 1/2, empty stdout, plain text stderr (unlike check/verify-embargo exit 1).
     let priv_proj = dir.join("private.okf.yaml");
     fs::write(&priv_proj, template).unwrap();
     let err_out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
@@ -1621,4 +1621,33 @@ fn export_public_json_reports_digests_and_counts() {
     assert!(String::from_utf8_lossy(&missing_out.stderr).contains("error:"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_cli_rejects_empty_and_whitespace_target_dir() {
+    for raw in ["", "   "] {
+        let out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
+            .args([
+                "init",
+                raw,
+                "--project-id",
+                "p1",
+                "--title",
+                "Title",
+                "--client",
+                "Client",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "raw={raw:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for raw={raw:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("error: target directory must not be empty"),
+            "unexpected stderr for raw={raw:?}: {stderr}"
+        );
+    }
 }
