@@ -509,9 +509,15 @@ fn leading_spaces(line: &str) -> usize {
 fn strip_inline_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let bytes = line.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
         match b {
+            b'\\' if in_double => escaped = true,
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
@@ -531,10 +537,30 @@ fn split_kv(s: &str) -> Option<(&str, String)> {
 }
 
 fn unquote(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::with_capacity(s.len() - 2);
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
     } else {
         s.to_string()
     }

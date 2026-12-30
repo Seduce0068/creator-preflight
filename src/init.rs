@@ -2,7 +2,8 @@
 
 use crate::checks::json_escape;
 use crate::rfc3339::{now_rfc3339_utc_offset, parse_rfc3339};
-use crate::safety::is_symlink;
+use crate::safety::{is_symlink, sanitize_human_text};
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,26 +35,34 @@ masters/**/*.moc3 filter=lfs diff=lfs merge=lfs -text lockable
 masters/**/*.ai filter=lfs diff=lfs merge=lfs -text lockable
 masters/**/*.indd filter=lfs diff=lfs merge=lfs -text lockable
 masters/**/*.zip filter=lfs diff=lfs merge=lfs -text lockable
+
+# Delivery & public exports: keep large binaries on Git LFS
+dist/**/*.psd filter=lfs diff=lfs merge=lfs -text
+dist/**/*.clip filter=lfs diff=lfs merge=lfs -text
+dist/**/*.png filter=lfs diff=lfs merge=lfs -text
+dist/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+public/**/*.png filter=lfs diff=lfs merge=lfs -text
+public/**/*.jpg filter=lfs diff=lfs merge=lfs -text
 ";
 
 const DEFAULT_GITIGNORE: &str = "\
-# Temporary working files & caches
-work/
+# Temporary working files & caches (root-anchored so masters/ subfolders stay tracked)
+/work/
 *.tmp
 *.lock
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Layer 3 (large media kept outside Git; record SHA-256 + storage pointer in meta/provenance.json)
+# Layer 3 (large media kept outside Git; back up externally via NAS/cloud sync)
 *.mp4
 *.mov
 *.mkv
 *.avi
 *.wav
 *.flac
-timelapse/
-cache/
+/timelapse/
+/cache/
 ";
 
 const PROJECT_CHECK_SH: &str = "\
@@ -65,32 +74,57 @@ SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)
 PROJECT_DIR=$(CDPATH= cd -- \"$SCRIPT_DIR/..\" && pwd)
 
 if [ \"$#\" -lt 1 ]; then
-  echo \"Usage: $0 <file-to-check>\" >&2
+  echo \"Usage: $0 <file-to-check> [more-files...]\" >&2
   exit 2
 fi
 
-TARGET=\"$1\"
-exec creator-preflight check \"$PROJECT_DIR/meta/project.okf.yaml\" \\
-  --input \"$TARGET\" \\
-  --rights \"$PROJECT_DIR/meta/rights.okf.yaml\" \\
-  --whitelist \"$PROJECT_DIR/meta/assets-whitelist.okf.yaml\"
+if ! command -v creator-preflight >/dev/null 2>&1; then
+  echo \"error: creator-preflight not found on PATH (install with: cargo install --path <repo>)\" >&2
+  exit 2
+fi
+
+MAX_RC=0
+for TARGET in \"$@\"; do
+  set +e
+  creator-preflight check \"$PROJECT_DIR/meta/project.okf.yaml\" \\
+    --input \"$TARGET\" \\
+    --rights \"$PROJECT_DIR/meta/rights.okf.yaml\" \\
+    --whitelist \"$PROJECT_DIR/meta/assets-whitelist.okf.yaml\"
+  RC=$?
+  set -e
+  if [ \"$RC\" -gt \"$MAX_RC\" ]; then
+    MAX_RC=$RC
+  fi
+done
+exit \"$MAX_RC\"
 ";
 
 const PROJECT_CHECK_PS1: &str = "\
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
-    [string]$Target
+    [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$Targets
 )
 
 $ErrorActionPreference = \"Stop\"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectDir = Split-Path -Parent $ScriptDir
 
-& creator-preflight check (Join-Path $ProjectDir \"meta\\project.okf.yaml\") `
-    --input $Target `
-    --rights (Join-Path $ProjectDir \"meta\\rights.okf.yaml\") `
-    --whitelist (Join-Path $ProjectDir \"meta\\assets-whitelist.okf.yaml\")
-exit $LASTEXITCODE
+if (-not (Get-Command creator-preflight -ErrorAction SilentlyContinue)) {
+    Write-Error \"creator-preflight not found on PATH (install with: cargo install --path <repo>)\"
+    exit 2
+}
+
+$MaxRc = 0
+foreach ($Target in $Targets) {
+    & creator-preflight check (Join-Path $ProjectDir \"meta\\project.okf.yaml\") `
+        --input $Target `
+        --rights (Join-Path $ProjectDir \"meta\\rights.okf.yaml\") `
+        --whitelist (Join-Path $ProjectDir \"meta\\assets-whitelist.okf.yaml\")
+    if ($LASTEXITCODE -gt $MaxRc) {
+        $MaxRc = $LASTEXITCODE
+    }
+}
+exit $MaxRc
 ";
 
 const PROJECT_README: &str = "\
@@ -101,12 +135,15 @@ const PROJECT_README: &str = "\
 - `work/`: Scratch files and temporary exports (ignored by Git).
 - `dist/`: Preflight-checked delivery artifacts.
 - `public/`: Embargo-cleared, metadata-stripped exports for portfolio/SNS.
-- `scripts/`: One-click drag-and-drop wrappers (`check-delivery.sh`, `check-delivery.ps1`).
+- `scripts/`: One-click drag-and-drop wrappers (`check-delivery.sh`, `check-delivery.ps1`). Supports multiple dropped files and returns the highest exit code.
 
 ## Common Commands
 
 ```bash
-# Check a delivery export
+# Install CLI onto PATH (from creator-preflight repo)
+cargo install --path .
+
+# Check one or more delivery exports
 creator-preflight check meta/project.okf.yaml --input dist/example.png --rights meta/rights.okf.yaml --whitelist meta/assets-whitelist.okf.yaml
 
 # Record immutable milestone hash (does not modify master)
@@ -143,6 +180,7 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
     validate_scalar_field("project-id", input.project_id)?;
     validate_scalar_field("title", input.title)?;
     validate_scalar_field("client", input.client)?;
+    validate_scalar_field("embargo-until", input.embargo_until)?;
 
     if !matches!(
         input.visibility,
@@ -150,7 +188,7 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
     ) {
         return Err(format!(
             "invalid --visibility '{}' (must be 'nda_private', 'portfolio_only', or 'public')",
-            input.visibility
+            sanitize_human_text(input.visibility)
         ));
     }
 
@@ -162,23 +200,21 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
 
     let generated_at = match input.generated_at_override {
         Some(ts) => {
+            validate_scalar_field("generated-at", ts)?;
             let _ = parse_rfc3339(ts)?;
             ts.to_string()
         }
         None => now_rfc3339_utc_offset(),
     };
 
-    if is_symlink(input.target_dir) {
-        return Err(format!(
-            "Copy-on-Write violation: target directory '{}' is a symlink",
-            input.target_dir.display()
-        ));
-    }
+    // Validate all ancestor components (and strip trailing slashes so `link/` is caught).
+    validate_no_symlink_components(input.target_dir)?;
 
     let dirs = ["masters", "work", "dist", "public", "meta", "scripts"];
     let project_yaml = build_project_yaml(input, &generated_at);
     let rights_yaml = build_rights_yaml(input, &generated_at);
     let whitelist_yaml = build_whitelist_yaml(&generated_at);
+    let checklist_md = render_contract_checklist(&generated_at);
 
     let files: [(&str, &str, bool); 9] = [
         (".gitattributes", DEFAULT_GITATTRIBUTES, false),
@@ -187,73 +223,96 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
         ("meta/project.okf.yaml", &project_yaml, false),
         ("meta/rights.okf.yaml", &rights_yaml, false),
         ("meta/assets-whitelist.okf.yaml", &whitelist_yaml, false),
-        (
-            "meta/contract-checklist.md",
-            CONTRACT_CHECKLIST_TEMPLATE,
-            false,
-        ),
+        ("meta/contract-checklist.md", &checklist_md, false),
         ("scripts/check-delivery.sh", PROJECT_CHECK_SH, true),
         ("scripts/check-delivery.ps1", PROJECT_CHECK_PS1, false),
     ];
 
-    // Fail closed before writing anything if any target file already exists or is a symlink.
-    for (rel, _, _) in files {
-        let dest = input.target_dir.join(rel);
-        if dest.exists() || is_symlink(&dest) {
-            return Err(format!(
-                "refusing to overwrite existing path '{}'",
-                dest.display()
-            ));
-        }
-    }
-
-    fs::create_dir_all(input.target_dir).map_err(|e| {
-        format!(
-            "failed to create project directory '{}': {e}",
-            input.target_dir.display()
-        )
-    })?;
-
-    let mut created_dirs = Vec::with_capacity(dirs.len());
+    // Preflight all subdirectories and target files before creating anything.
     for rel in dirs {
         let dir_path = input.target_dir.join(rel);
         if is_symlink(&dir_path) {
             return Err(format!(
                 "Copy-on-Write violation: directory '{}' is a symlink",
-                dir_path.display()
+                sanitize_human_text(&dir_path.display().to_string())
             ));
         }
-        fs::create_dir_all(&dir_path).map_err(|e| {
-            format!(
-                "failed to create subdirectory '{}': {e}",
-                dir_path.display()
-            )
-        })?;
-        created_dirs.push(rel.to_string());
+        if dir_path.exists() && !dir_path.is_dir() {
+            return Err(format!(
+                "refusing to overwrite non-directory path '{}'",
+                sanitize_human_text(&dir_path.display().to_string())
+            ));
+        }
+    }
+    for (rel, _, _) in files {
+        let dest = input.target_dir.join(rel);
+        if dest.exists() || is_symlink(&dest) {
+            return Err(format!(
+                "refusing to overwrite existing path '{}'",
+                sanitize_human_text(&dest.display().to_string())
+            ));
+        }
     }
 
-    let mut created_files = Vec::with_capacity(files.len());
+    let mut created_dir_paths: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<String> = Vec::new();
+    let mut created_file_paths: Vec<PathBuf> = Vec::new();
+    let mut created_files: Vec<String> = Vec::new();
+
+    if !input.target_dir.exists() {
+        fs::create_dir_all(input.target_dir).map_err(|e| {
+            format!(
+                "failed to create project directory '{}': {e}",
+                sanitize_human_text(&input.target_dir.display().to_string())
+            )
+        })?;
+        created_dir_paths.push(input.target_dir.to_path_buf());
+    }
+
+    for rel in dirs {
+        let dir_path = input.target_dir.join(rel);
+        if !dir_path.exists() {
+            if let Err(e) = fs::create_dir(&dir_path) {
+                rollback_init(&created_file_paths, &created_dir_paths);
+                return Err(format!(
+                    "failed to create subdirectory '{}': {e}",
+                    sanitize_human_text(&dir_path.display().to_string())
+                ));
+            }
+            created_dir_paths.push(dir_path);
+            created_dirs.push(rel.to_string());
+        }
+    }
+
     for (rel, content, executable) in files {
         let dest = input.target_dir.join(rel);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .map_err(|e| format!("failed to create '{}': {e}", dest.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
-        #[cfg(unix)]
-        if executable {
-            let mut perms = file
-                .metadata()
-                .map_err(|e| format!("failed to stat '{}': {e}", dest.display()))?
-                .permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&dest, perms)
-                .map_err(|e| format!("failed to chmod '{}': {e}", dest.display()))?;
+        let write_res: Result<(), String> = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| format!("failed to create '{}': {e}", dest.display()))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+            #[cfg(unix)]
+            if executable {
+                let mut perms = file
+                    .metadata()
+                    .map_err(|e| format!("failed to stat '{}': {e}", dest.display()))?
+                    .permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&dest, perms)
+                    .map_err(|e| format!("failed to chmod '{}': {e}", dest.display()))?;
+            }
+            #[cfg(not(unix))]
+            let _ = executable;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            rollback_init(&created_file_paths, &created_dir_paths);
+            return Err(sanitize_human_text(&e));
         }
-        #[cfg(not(unix))]
-        let _ = executable;
+        created_file_paths.push(dest);
         created_files.push(rel.to_string());
     }
 
@@ -265,11 +324,41 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
     })
 }
 
+fn rollback_init(files: &[PathBuf], dirs: &[PathBuf]) {
+    for f in files.iter().rev() {
+        let _ = fs::remove_file(f);
+    }
+    for d in dirs.iter().rev() {
+        let _ = fs::remove_dir(d);
+    }
+}
+
+fn validate_no_symlink_components(path: &Path) -> Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("failed to determine current directory: {e}"))?
+            .join(path)
+    };
+    let mut prefix = PathBuf::new();
+    for comp in abs.components() {
+        prefix.push(comp);
+        if is_symlink(&prefix) {
+            return Err(format!(
+                "Copy-on-Write violation: path component '{}' is a symlink",
+                sanitize_human_text(&prefix.display().to_string())
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn format_init_human(report: &InitReport) -> String {
     format!(
-        "[OK] initialized creator project '{}' at {} ({} dirs, {} files)\n  next: git init && git lfs install && edit meta/project.okf.yaml",
-        report.project_id,
-        report.target_dir.display(),
+        "[OK] initialized creator project '{}' at {} ({} new dirs, {} files)\n  next: git init && git lfs install && review meta/project.okf.yaml & meta/rights.okf.yaml",
+        sanitize_human_text(&report.project_id),
+        sanitize_human_text(&report.target_dir.display().to_string()),
         report.created_dirs.len(),
         report.created_files.len()
     )
@@ -311,6 +400,20 @@ fn yaml_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn render_contract_checklist(generated_at: &str) -> String {
+    CONTRACT_CHECKLIST_TEMPLATE
+        .replace(
+            "at: \"2026-12-30T01:02:00+09:00\"",
+            &format!("at: {}", yaml_quote(generated_at)),
+        )
+        .replace("`project.okf.yaml`", "`meta/project.okf.yaml`")
+        .replace("`rights.okf.yaml`", "`meta/rights.okf.yaml`")
+        .replace(
+            "`assets-whitelist.okf.yaml`",
+            "`meta/assets-whitelist.okf.yaml`",
+        )
+}
+
 fn build_project_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
     let prefix = sanitize_prefix(input.project_id);
     [
@@ -344,6 +447,7 @@ fn build_project_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
 
 fn build_rights_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
     let work_id = format!("work-{}", input.project_id);
+    let portfolio_allowed = input.visibility == "public";
     [
         "type: RightsRecord".to_string(),
         format!("work_id: {}", yaml_quote(&work_id)),
@@ -353,7 +457,7 @@ fn build_rights_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
         "moral_rights_waiver: \"limited\"".to_string(),
         "exclusivity: \"exclusive\"".to_string(),
         "credit_required: true".to_string(),
-        "portfolio_allowed: false".to_string(),
+        format!("portfolio_allowed: {portfolio_allowed}"),
         format!("embargo_until: {}", yaml_quote(input.embargo_until)),
         "watermark_required: true".to_string(),
         "third_party_assets:".to_string(),
