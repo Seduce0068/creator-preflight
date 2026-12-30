@@ -177,6 +177,14 @@ pub struct InitReport {
 }
 
 pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
+    if input.target_dir.as_os_str().is_empty()
+        || input
+            .target_dir
+            .to_str()
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err("target directory must not be empty".to_string());
+    }
     validate_scalar_field("project-id", input.project_id)?;
     validate_scalar_field("title", input.title)?;
     validate_scalar_field("client", input.client)?;
@@ -615,5 +623,22 @@ mod tests {
         assert!(!dir.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_project_rejects_empty_and_whitespace_target_dir() {
+        for raw in ["", "   ", "\t"] {
+            let err = init_project(&InitInput {
+                target_dir: Path::new(raw),
+                project_id: "p1",
+                title: "Title",
+                client: "Client",
+                visibility: "nda_private",
+                embargo_until: "none",
+                generated_at_override: Some("2026-12-30T10:00:00+09:00"),
+            })
+            .unwrap_err();
+            assert_eq!(err, "target directory must not be empty");
+        }
     }
 }
