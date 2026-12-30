@@ -8,3 +8,4 @@ pub mod provenance;
 pub mod rfc3339;
 pub mod safety;
 pub mod sha256;
+pub mod wasm;

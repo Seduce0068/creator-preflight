@@ -61,8 +61,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\to\project\scri
 
 iPadOS / iOS では署名なし CLI バイナリを直接実行できないため、以下の 2 導線を推奨します。
 
-1. **クラウド同期フォルダ連携（今すぐ運用可能）**: Procreate や CLIP STUDIO PAINT から iCloud Drive / OneDrive / Dropbox の案件フォルダ（`deliverables/`）へ書き出し、同じフォルダを同期している Mac / Windows 側で `creator-preflight check` を実行します。
-2. **ローカル完結 Wasm 版（Safari 対応・サーバー送信ゼロ）**: コアライブラリ（`creator_preflight`）は外部依存ゼロの純粋 Rust で、`wasm32-unknown-unknown` ターゲットでのビルドを CI で継続検証しています。iPad / iPhone の Safari 上でファイルを選ぶだけで外部送信なし（NDA 安全）に検品できる薄い静的 Web UI を Phase 3 で追加予定です。
+1. **クラウド同期フォルダ連携（今すぐ運用可能）**: Procreate や CLIP STUDIO PAINT から iCloud Drive / OneDrive / Dropbox の案件フォルダ（`dist/` 等の同期フォルダ）へ書き出し、同じフォルダを同期している Mac / Windows 側で `scripts/check-delivery.sh`（macOS / Linux）または `scripts/check-delivery.ps1`（Windows、案件フォルダの `meta/`・`scripts/` を含めて同期するかローカルラッパーへファイルパスを渡す）を実行します。
+2. **ローカル完結 Wasm 版（Safari 対応・サーバー送信ゼロ）**: コアライブラリ（`creator_preflight`）は外部依存ゼロの純粋 Rust で、`wasm32-unknown-unknown` ターゲットでのビルドを CI で継続検証しています。iPad / iPhone の Safari 上でファイルを選ぶだけで外部送信なし（NDA 安全）に画像ヘッダ・構造・メタデータを検品できる薄い静的 Web UI を Phase 3 で追加予定です（現行 Wasm C-ABI は戻り値 `0`/`1` で、`rights.okf.yaml`・Embargo・`deliverables` 仕様検証を行う CLI の `0`/`1`/`2` とは別範囲）。
 
 ## 3. `public-sync` Embargo ゲート
 
