@@ -1,6 +1,6 @@
 use creator_preflight::checks::{format_report_human, format_report_json, run_preflight_checks};
 use creator_preflight::embargo::{format_embargo_human, format_embargo_json, verify_embargo};
-use creator_preflight::export::export_public;
+use creator_preflight::export::{export_public, format_export_human, format_export_json};
 use creator_preflight::init::{format_init_human, format_init_json, init_project, InitInput};
 use creator_preflight::okf::{load_project, load_rights, load_whitelist};
 use creator_preflight::provenance::{record_provenance, ProvenanceInput};
@@ -317,6 +317,7 @@ fn cmd_export_public(args: &[String]) -> i32 {
     let mut input_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut now_override: Option<String> = None;
+    let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -333,6 +334,10 @@ fn cmd_export_public(args: &[String]) -> i32 {
             "--now" => next_opt_value(args, &mut i, "--now").map(|v| {
                 now_override = Some(v);
             }),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
             arg if !arg.starts_with('-') && project_path.is_none() => {
                 project_path = Some(PathBuf::from(arg));
                 Ok(())
@@ -380,12 +385,11 @@ fn cmd_export_public(args: &[String]) -> i32 {
         now_override.as_deref(),
     ) {
         Ok(res) => {
-            println!(
-                "[OK] exported {} ({} bytes, stripped {} metadata chunks/segments)",
-                res.output_path.display(),
-                res.output_bytes,
-                res.removed_chunks
-            );
+            if json {
+                println!("{}", format_export_json(&res));
+            } else {
+                println!("{}", format_export_human(&res));
+            }
             0
         }
         Err((code, msg)) => {
@@ -475,7 +479,7 @@ fn print_usage() {
            creator-preflight check <project.okf.yaml> --input <file> [--deliverable <id>] [--rights <yaml>] [--whitelist <yaml>] [--json]\n\
            creator-preflight verify-embargo <project.okf.yaml> [--rights <yaml>] [--now <rfc3339>] [--json]\n\
            creator-preflight record-provenance <project.okf.yaml> --tag <tag> --master <file> [--timelapse <file>] [--tool <name>] [--recorded-at <rfc3339>] [--out <provenance.json>]\n\
-           creator-preflight export-public <project.okf.yaml> --input <file> --out-dir <dir> [--rights <yaml>] [--now <rfc3339>]\n\
+           creator-preflight export-public <project.okf.yaml> --input <file> --out-dir <dir> [--rights <yaml>] [--now <rfc3339>] [--json]\n\
            creator-preflight init <dir> --project-id <id> --title <title> --client <client> [--visibility nda_private|portfolio_only|public] [--embargo-until <rfc3339|tbd|none>] [--generated-at <rfc3339>] [--json]\n\
          \n\
          EXIT CODES:\n\

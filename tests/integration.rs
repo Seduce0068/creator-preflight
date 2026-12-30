@@ -1515,3 +1515,110 @@ fn regression_init_visibility_rights_and_enotdir() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn export_public_json_reports_digests_and_counts() {
+    let dir = temp_dir("export_json");
+    let template = include_str!("../templates/project.okf.yaml");
+    let proj = dir.join("project.okf.yaml");
+    let proj_yaml = template
+        .replace("visibility: \"nda_private\"", "visibility: \"public\"")
+        .replace(
+            "embargo_until: \"2027-03-01T00:00:00+09:00\"",
+            "embargo_until: \"none\"",
+        );
+    assert_ne!(proj_yaml, template, "template replacements must apply");
+    fs::write(&proj, &proj_yaml).unwrap();
+
+    let in_dir = dir.join("dist");
+    fs::create_dir_all(&in_dir).unwrap();
+    let in_file = in_dir.join("src.png");
+    let png = build_synthetic_png(64, 64, 6, Some(72), Some(b"Author\0Secret"), true, None);
+    fs::write(&in_file, &png).unwrap();
+    let out_dir = dir.join("public");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
+        .args([
+            "export-public",
+            proj.to_str().unwrap(),
+            "--input",
+            in_file.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--now",
+            "2027-04-01T00:00:00+09:00",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty(), "expected empty stderr on success");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let in_hex = creator_preflight::sha256::sha256_bytes_hex(&png);
+    let out_bytes = fs::read(out_dir.join("src.png")).unwrap();
+    let out_hex = creator_preflight::sha256::sha256_bytes_hex(&out_bytes);
+    assert!(stdout.contains("\"status\": \"ok\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("\"input_bytes\": {}", png.len())),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("\"output_bytes\": {}", out_bytes.len())),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"removed_chunks\": 2"),
+        "expected tEXt + tIME stripped, stdout: {stdout}"
+    );
+    assert!(stdout.contains(&format!("\"input_sha256\": \"{in_hex}\"")));
+    assert!(stdout.contains(&format!("\"output_sha256\": \"{out_hex}\"")));
+    assert_ne!(in_hex, out_hex);
+
+    // Error contract matches check/verify-embargo/init: exit != 0, empty stdout, plain text stderr.
+    let priv_proj = dir.join("private.okf.yaml");
+    fs::write(&priv_proj, template).unwrap();
+    let err_out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
+        .args([
+            "export-public",
+            priv_proj.to_str().unwrap(),
+            "--input",
+            in_file.to_str().unwrap(),
+            "--out-dir",
+            dir.join("public_denied").to_str().unwrap(),
+            "--now",
+            "2026-12-30T00:00:00+09:00",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(1));
+    assert!(err_out.stdout.is_empty(), "expected empty stdout on error");
+    assert!(String::from_utf8_lossy(&err_out.stderr).contains("error:"));
+
+    // Missing input also follows stderr plain-text error contract with --json.
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
+        .args([
+            "export-public",
+            proj.to_str().unwrap(),
+            "--input",
+            dir.join("missing.png").to_str().unwrap(),
+            "--out-dir",
+            dir.join("public_missing").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_out.status.code(), Some(2));
+    assert!(
+        missing_out.stdout.is_empty(),
+        "expected empty stdout on missing input"
+    );
+    assert!(String::from_utf8_lossy(&missing_out.stderr).contains("error:"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
