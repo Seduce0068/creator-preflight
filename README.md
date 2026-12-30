@@ -80,4 +80,4 @@ rustup target add wasm32-unknown-unknown
 cargo build --lib --release --target wasm32-unknown-unknown --locked
 ```
 
-変更履歴は `CHANGELOG.md` を参照してください。
+Safari 向け呼び出し例・C-ABI 契約は `docs/wasm-safari-guide.md`、変更履歴は `CHANGELOG.md` を参照してください。
