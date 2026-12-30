@@ -46,7 +46,7 @@ jobs:
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked=false --target "${{ matrix.target }}"
+        run: cargo build --release --target "${{ matrix.target }}"
       - name: Package artifact
         shell: bash
         run: |
