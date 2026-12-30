@@ -66,3 +66,18 @@ creator-preflight init projects/2026-001-client-a \
 ```
 
 - `docs/integrations.md`: `public-sync`・`policy-guard`・デスクトップ右クリック/ドラッグ＆ドロップ連携ガイド。
+
+## プラットフォーム別配布・ブラウザ連携
+
+- **macOS（Apple Silicon / Intel）**: GitHub Releases の `creator-preflight-aarch64-apple-darwin.tar.gz` / `creator-preflight-x86_64-apple-darwin.tar.gz`（Gatekeeper 解除・Finder クイックアクション設定は `docs/integrations.md` 参照）。
+- **Windows（x64）**: `creator-preflight-x86_64-pc-windows-msvc.zip`（`shell:sendto` ドラッグ＆ドロップ登録は `docs/integrations.md` 参照）。
+- **Linux（x86_64 / aarch64）**: `creator-preflight-{x86_64,aarch64}-unknown-linux-gnu.tar.gz`。
+- **iPadOS / iOS（NDA 安全・ローカル完結）**: クラウド同期フォルダ連携（iCloud Drive / OneDrive / Dropbox）に加え、`wasm32-unknown-unknown` 向けゼロ依存 `.wasm`（`creator_preflight.wasm`）ビルドに対応しています。
+
+```bash
+# ローカル完結 Wasm バイナリのビルド
+rustup target add wasm32-unknown-unknown
+cargo build --lib --release --target wasm32-unknown-unknown --locked
+```
+
+変更履歴は `CHANGELOG.md` を参照してください。

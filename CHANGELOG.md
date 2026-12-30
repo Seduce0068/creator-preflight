@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to `creator-preflight` are documented in this file.
+
+## [0.1.0] - 2026-12-30
+
+### Added
+- **Phase 1 CLI & OKF templates (#1)**: zero-dependency Rust `std`-only CLI (`check`, `verify-embargo`, `record-provenance`, `export-public`) with Fail-Closed validation, Copy-on-Write master protection, deterministic exit codes (`0`/`1`/`2`), and OKF templates under `templates/`.
+- **Phase 2 project scaffolder & integration guide (#3)**: `creator-preflight init` for generating 3-layer creator projects (`masters/`, `work/`, `dist/`, `public/`, `meta/`, `scripts/`), drag-and-drop launchers (`check-delivery.sh` / `check-delivery.ps1`), and `docs/integrations.md`.
+- **Cross-platform release workflow (#4)**: automated builds for Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`) with unified `creator-preflight-<target>/` archives, `SHA256SUMS.txt`, tag-to-`Cargo.toml` version verification, `GH_REPO` resolution, and idempotent release publishing.
+- **Creator platform guides & CI hardening (#6)**: macOS (Apple Silicon / Intel, Gatekeeper removal, Automator Quick Action), Windows (`shell:sendto` registration), and iPadOS / iOS (iCloud Drive / OneDrive / Dropbox sync and zero-upload Wasm direction) guides; CI enforces `--locked`, `persist-credentials: false`, and `wasm32-unknown-unknown` build checks.
+- **Zero-dependency Wasm inspection API (#7)**: `src/wasm.rs` (`inspect_bytes_json` and `#[cfg(target_arch = "wasm32")]` C-ABI exports `cpf_alloc`, `cpf_dealloc`, `cpf_inspect_bytes`, `cpf_result_ptr`, `cpf_result_len`), `[lib] crate-type = ["cdylib", "rlib"]` emitting `creator_preflight.wasm`, and CI `wasm32` clippy + release build checks.
+
+### Fixed
+- **PSD / provenance lock hardening (#2)**: strict PSD structure checks, `O_NOFOLLOW` lock file handling, and bounded lock wait timeouts.
+- **Project init rollback & edge tests (#5)**: ancestor-directory rollback tracking on `init` failures, sanitized rollback failure warnings, `portfolio_only`/`nda_private` and `ENOTDIR` edge tests, and `Cargo.lock` for reproducible `--locked` builds.
+- **32-bit PNG chunk length overflow guard (#7)**: `payload_end.checked_add(4)` prevents overflow/trap on crafted PNG inputs in `wasm32` builds.
