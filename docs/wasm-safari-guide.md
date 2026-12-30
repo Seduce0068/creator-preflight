@@ -5,13 +5,13 @@ iPad / iPhone の Safari 上で画像ファイルをメモリに読み込んで�
 
 ## 1. 検査範囲と終了コードの違い
 
-| 項目 | Wasm C-ABI (`creator_preflight.wasm`) | CLI (`creator-preflight check`) |
-| --- | --- | --- |
-| 対象 | PNG / JPEG / PSD のヘッダ・CRC/EOI・メタデータ | 上記に加え `rights.okf.yaml`・Embargo・`deliverables`・第三者素材ホワイトリスト |
-| 戻り値 | `0`（解析成功）/ `1`（解析エラー） | `0`（合格）/ `1`（検品不合格・Embargo 未解禁）/ `2`（設定・スキーマ・CoW 違反・I/O エラー） |
-| 実行場所 | ブラウザ内メモリ（外部通信なし） | macOS / Windows / Linux ローカル |
+| 項目 | Wasm C-ABI (`creator_preflight.wasm`) | CLI (`creator-preflight check`) | CLI (`creator-preflight verify-embargo`) |
+| --- | --- | --- | --- |
+| 対象 | PNG / JPEG / PSD のヘッダ・CRC/EOI・メタデータ | 画像検査に加え `rights.okf.yaml`・`deliverables`・第三者素材ホワイトリスト | `project.okf.yaml` / `rights.okf.yaml` に基づく Embargo 解禁判定 |
+| 戻り値 | `0`（解析成功）/ `1`（解析エラー） | `0`（合格）/ `1`（検品不合格）/ `2`（設定・スキーマ・I/O エラー） | `0`（公開許可）/ `1`（未解禁・拒否）/ `2`（設定・スキーマ・I/O エラー） |
+| 実行場所 | ブラウザ内メモリ（外部通信なし） | macOS / Windows / Linux ローカル | macOS / Windows / Linux ローカル |
 
-> 納品前の最終ゲート（`rights` / Embargo / `deliverables` 仕様確認）は、iCloud Drive / OneDrive / Dropbox 等の同期フォルダ経由で Mac / Windows 側の `scripts/check-delivery.sh` または `scripts/check-delivery.ps1` を実行してください（`docs/integrations.md` 参照）。
+> `scripts/check-delivery.sh` / `scripts/check-delivery.ps1` が呼ぶのは `creator-preflight check` のみで、Embargo 判定は行いません。公開・納品の最終ゲートでは、iCloud Drive / OneDrive / Dropbox 等の同期フォルダ経由で Mac / Windows 側から `creator-preflight verify-embargo meta/project.okf.yaml --rights meta/rights.okf.yaml`（公開書き出しは `export-public`）もあわせて実行してください（`docs/integrations.md` 参照）。
 
 ## 2. ビルド方法
 
@@ -28,7 +28,7 @@ cargo build --lib --release --target wasm32-unknown-unknown --locked
 | `cpf_alloc` | `(len: usize) -> *mut u8` | Wasm 線形メモリに `len` バイト（アラインメント 1）確保。`len == 0` / 上限超過 / 失敗時は `0`（null）を返す |
 | `cpf_dealloc` | `(ptr: *mut u8, len: usize)` | `cpf_alloc(len)` が返したポインタを同じ `len` で **1 回だけ**解放 |
 | `cpf_inspect_bytes` | `(ptr: *const u8, len: usize) -> i32` | バイト列を検査し、結果 UTF-8 JSON を内部バッファへ格納。`0` = OK、`1` = error |
-| `cpf_result_ptr` | `() -> *const u8` | 直近結果の UTF-8 JSON 先頭ポインタ。**次回呼び出し前にコピー必須**、**`cpf_dealloc` 禁止** |
+| `cpf_result_ptr` | `() -> *const u8` | 直近結果の UTF-8 JSON 先頭ポインタ。**次回呼び出し前にコピー必須**、**`cpf_dealloc` 禁止**。初回呼び出し前や `cpf_result_len() == 0` のときは `0x1` 等の非 null dangling pointer が返るため参照しないこと |
 | `cpf_result_len` | `() -> usize` | 直近結果のバイト長（初回呼び出し前は `0`） |
 
 `cpf_result_ptr()` の値は次の `cpf_inspect_bytes()` 呼び出しで無効になるため、JS 側で必ず即座に `TextDecoder` 等でコピーしてください。
@@ -56,7 +56,7 @@ cargo build --lib --release --target wasm32-unknown-unknown --locked
       const rc = cpf_inspect_bytes(ptr, bytes.length);
       const outPtr = cpf_result_ptr();
       const outLen = cpf_result_len();
-      const json = decoder.decode(new Uint8Array(memory.buffer, outPtr, outLen));
+      const json = outLen > 0 ? decoder.decode(new Uint8Array(memory.buffer, outPtr, outLen)) : '{}';
       document.getElementById('out').textContent = JSON.stringify({ rc, result: JSON.parse(json) }, null, 2);
     } finally {
       if (ptr !== 0) cpf_dealloc(ptr, bytes.length);
@@ -78,12 +78,15 @@ cargo build --lib --release --target wasm32-unknown-unknown --locked
   "width_px": 2480,
   "height_px": 3508,
   "dpi": 350,
-  "color_mode": "RGBA",
+  "color_mode": "RGB",
   "has_alpha": true,
   "size_bytes": 123456,
   "metadata_findings": []
 }
 ```
+
+- `color_mode`: PNG は `"GRAY"` / `"RGB"` に正規化され、透過の有無は `has_alpha` で別途表現します（例: PNG color type 6 は `"color_mode": "RGB", "has_alpha": true`）。JPEG / PSD では `"GRAY"` / `"RGB"` / `"CMYK"` 等を返します。
+- `dpi`: 解像度情報が存在しない場合は `null` になります。
 
 ### エラー時（`rc === 1`）
 
