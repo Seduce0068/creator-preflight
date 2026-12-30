@@ -7,6 +7,7 @@ All notable changes to `creator-preflight` are documented in this file.
 ### Added
 - **iPadOS / iOS Safari Wasm guide (#9)**: `docs/wasm-safari-guide.md` covering C-ABI memory contracts, `cpf_result_ptr()` dangling-pointer guard, PNG/JPEG/PSD JSON schema (`color_mode` + `has_alpha`, nullable `dpi`), and `check` vs `verify-embargo` separation.
 - **`export-public --json` verification report (#10)**: `--json` flag emitting `status`, `output_path`, `input_bytes`, `output_bytes`, `removed_chunks`, `input_sha256`, and `output_sha256` (reusing zero-dependency `sha256_bytes_hex`), with error output aligned to plain-text stderr (exit `1`/`2`, empty stdout).
+- **`policy-guard` `masters/` write protection docs**: documented the merged `creatorMasterWrite` rule ([Seduce0068/policy-guard#75](https://github.com/Seduce0068/policy-guard/pull/75)) in `docs/integrations.md`, including the `meta/project.okf.yaml` opt-in marker contract and shell-hook scope boundaries.
 
 ## [0.1.0] - 2026-12-30
 
