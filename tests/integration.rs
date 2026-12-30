@@ -1404,6 +1404,20 @@ fn regression_init_review_fixes_roundtrip_symlink_public_ctrl_and_wrapper() {
         assert!(err_child.contains("symlink"));
         assert!(!real_dir.join("meta").exists());
         assert!(!real_dir.join("child").exists());
+
+        let dotdot_sym = root.join("missing").join("..").join("sym").join("child");
+        let err_dotdot = init_project(&InitInput {
+            target_dir: &dotdot_sym,
+            project_id: "p-sym-dotdot",
+            title: "T",
+            client: "C",
+            visibility: "nda_private",
+            embargo_until: "none",
+            generated_at_override: None,
+        })
+        .unwrap_err();
+        assert!(err_dotdot.contains(".."));
+        assert!(!real_dir.join("child").exists());
     }
 
     // 5. Desktop wrapper check-delivery.sh must check ALL args and fail if 2nd file fails.

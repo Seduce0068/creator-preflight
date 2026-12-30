@@ -292,6 +292,7 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
                 .create_new(true)
                 .open(&dest)
                 .map_err(|e| format!("failed to create '{}': {e}", dest.display()))?;
+            created_file_paths.push(dest.clone());
             file.write_all(content.as_bytes())
                 .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
             #[cfg(unix)]
@@ -312,7 +313,6 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
             rollback_init(&created_file_paths, &created_dir_paths);
             return Err(sanitize_human_text(&e));
         }
-        created_file_paths.push(dest);
         created_files.push(rel.to_string());
     }
 
@@ -334,6 +334,15 @@ fn rollback_init(files: &[PathBuf], dirs: &[PathBuf]) {
 }
 
 fn validate_no_symlink_components(path: &Path) -> Result<(), String> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Copy-on-Write violation: target path '{}' must not contain '..' components",
+            sanitize_human_text(&path.display().to_string())
+        ));
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -344,11 +353,21 @@ fn validate_no_symlink_components(path: &Path) -> Result<(), String> {
     let mut prefix = PathBuf::new();
     for comp in abs.components() {
         prefix.push(comp);
-        if is_symlink(&prefix) {
-            return Err(format!(
-                "Copy-on-Write violation: path component '{}' is a symlink",
-                sanitize_human_text(&prefix.display().to_string())
-            ));
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Copy-on-Write violation: path component '{}' is a symlink",
+                    sanitize_human_text(&prefix.display().to_string())
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Copy-on-Write violation: failed to inspect path component '{}': {e}",
+                    sanitize_human_text(&prefix.display().to_string())
+                ));
+            }
         }
     }
     Ok(())
@@ -356,7 +375,7 @@ fn validate_no_symlink_components(path: &Path) -> Result<(), String> {
 
 pub fn format_init_human(report: &InitReport) -> String {
     format!(
-        "[OK] initialized creator project '{}' at {} ({} new dirs, {} files)\n  next: git init && git lfs install && review meta/project.okf.yaml & meta/rights.okf.yaml",
+        "[OK] initialized creator project '{}' at {} ({} new dirs, {} files)\n  next: cd into the target directory, run `git init`, then `git lfs install`, and review meta/project.okf.yaml & meta/rights.okf.yaml",
         sanitize_human_text(&report.project_id),
         sanitize_human_text(&report.target_dir.display().to_string()),
         report.created_dirs.len(),
@@ -447,7 +466,7 @@ fn build_project_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
 
 fn build_rights_yaml(input: &InitInput<'_>, generated_at: &str) -> String {
     let work_id = format!("work-{}", input.project_id);
-    let portfolio_allowed = input.visibility == "public";
+    let portfolio_allowed = matches!(input.visibility, "public" | "portfolio_only");
     [
         "type: RightsRecord".to_string(),
         format!("work_id: {}", yaml_quote(&work_id)),
