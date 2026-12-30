@@ -1,6 +1,7 @@
 use creator_preflight::checks::{format_report_human, format_report_json, run_preflight_checks};
 use creator_preflight::embargo::{format_embargo_human, format_embargo_json, verify_embargo};
 use creator_preflight::export::export_public;
+use creator_preflight::init::{format_init_human, format_init_json, init_project, InitInput};
 use creator_preflight::okf::{load_project, load_rights, load_whitelist};
 use creator_preflight::provenance::{record_provenance, ProvenanceInput};
 use std::env;
@@ -32,6 +33,7 @@ fn main() {
         "verify-embargo" => cmd_verify_embargo(&args[1..]),
         "record-provenance" => cmd_record_provenance(&args[1..]),
         "export-public" => cmd_export_public(&args[1..]),
+        "init" => cmd_init(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand '{other}'");
             print_usage();
@@ -393,6 +395,78 @@ fn cmd_export_public(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_init(args: &[String]) -> i32 {
+    let mut target_dir: Option<PathBuf> = None;
+    let mut project_id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut client: Option<String> = None;
+    let mut visibility = "nda_private".to_string();
+    let mut embargo_until = "tbd".to_string();
+    let mut generated_at_override: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let res: Result<(), String> = match args[i].as_str() {
+            "--project-id" => {
+                next_opt_value(args, &mut i, "--project-id").map(|v| project_id = Some(v))
+            }
+            "--title" => next_opt_value(args, &mut i, "--title").map(|v| title = Some(v)),
+            "--client" => next_opt_value(args, &mut i, "--client").map(|v| client = Some(v)),
+            "--visibility" => next_opt_value(args, &mut i, "--visibility").map(|v| visibility = v),
+            "--embargo-until" => {
+                next_opt_value(args, &mut i, "--embargo-until").map(|v| embargo_until = v)
+            }
+            "--generated-at" => next_opt_value(args, &mut i, "--generated-at")
+                .map(|v| generated_at_override = Some(v)),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            arg if !arg.starts_with('-') && target_dir.is_none() => {
+                target_dir = Some(PathBuf::from(arg));
+                Ok(())
+            }
+            other => Err(format!("unexpected argument '{other}'")),
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        i += 1;
+    }
+
+    let (Some(target_dir), Some(project_id), Some(title), Some(client)) =
+        (target_dir, project_id, title, client)
+    else {
+        eprintln!("error: init requires <dir> --project-id <id> --title <title> --client <client>");
+        return 2;
+    };
+
+    match init_project(&InitInput {
+        target_dir: &target_dir,
+        project_id: &project_id,
+        title: &title,
+        client: &client,
+        visibility: &visibility,
+        embargo_until: &embargo_until,
+        generated_at_override: generated_at_override.as_deref(),
+    }) {
+        Ok(report) => {
+            if json {
+                println!("{}", format_init_json(&report));
+            } else {
+                println!("{}", format_init_human(&report));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    }
+}
+
 fn print_usage() {
     println!(
         "creator-preflight - Zero-dependency preflight checker & embargo gate for creators\n\
@@ -402,6 +476,7 @@ fn print_usage() {
            creator-preflight verify-embargo <project.okf.yaml> [--rights <yaml>] [--now <rfc3339>] [--json]\n\
            creator-preflight record-provenance <project.okf.yaml> --tag <tag> --master <file> [--timelapse <file>] [--tool <name>] [--recorded-at <rfc3339>] [--out <provenance.json>]\n\
            creator-preflight export-public <project.okf.yaml> --input <file> --out-dir <dir> [--rights <yaml>] [--now <rfc3339>]\n\
+           creator-preflight init <dir> --project-id <id> --title <title> --client <client> [--visibility nda_private|portfolio_only|public] [--embargo-until <rfc3339|tbd|none>] [--generated-at <rfc3339>] [--json]\n\
          \n\
          EXIT CODES:\n\
            0  PASS / Allowed\n\

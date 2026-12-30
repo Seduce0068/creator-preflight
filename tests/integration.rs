@@ -1174,3 +1174,283 @@ embargo_until: "none"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_creates_three_layer_project_and_passes_okf_loaders() {
+    use creator_preflight::init::{init_project, InitInput};
+    use creator_preflight::okf::{load_project, load_rights, load_whitelist};
+
+    let root = temp_dir("init-project");
+    let proj_dir = root.join("client-a-kv");
+
+    let report = init_project(&InitInput {
+        target_dir: &proj_dir,
+        project_id: "2026-099-client-a",
+        title: "Client A \"KV\" Project",
+        client: "Client A",
+        visibility: "nda_private",
+        embargo_until: "2027-06-01T00:00:00+09:00",
+        generated_at_override: Some("2026-12-30T13:00:00+09:00"),
+    })
+    .unwrap();
+    assert_eq!(report.created_dirs.len(), 6);
+    assert_eq!(report.created_files.len(), 9);
+
+    for d in ["masters", "work", "dist", "public", "meta", "scripts"] {
+        assert!(proj_dir.join(d).is_dir());
+    }
+    assert!(proj_dir.join(".gitattributes").is_file());
+    assert!(proj_dir.join(".gitignore").is_file());
+    assert!(proj_dir.join("scripts/check-delivery.sh").is_file());
+    assert!(proj_dir.join("scripts/check-delivery.ps1").is_file());
+
+    let project = load_project(&proj_dir.join("meta/project.okf.yaml")).unwrap();
+    let rights = load_rights(&proj_dir.join("meta/rights.okf.yaml")).unwrap();
+    let whitelist = load_whitelist(&proj_dir.join("meta/assets-whitelist.okf.yaml")).unwrap();
+    assert_eq!(project.project_id, "2026-099-client-a");
+    assert_eq!(rights.project_id, "2026-099-client-a");
+    assert_eq!(whitelist.assets.len(), 1);
+    assert_eq!(project.title, "Client A \"KV\" Project");
+    assert_eq!(project.client, "Client A");
+    let checklist = fs::read_to_string(proj_dir.join("meta/contract-checklist.md")).unwrap();
+    assert!(checklist.contains("2026-12-30T13:00:00+09:00"));
+    assert!(checklist.contains("`meta/project.okf.yaml`"));
+
+    // nda_private project must fail closed in embargo gate.
+    let verdict =
+        verify_embargo(&project, Some(&rights), Some("2028-01-01T00:00:00+09:00")).unwrap();
+    assert!(!verdict.allowed);
+
+    // Re-running init on the same dir must refuse to overwrite existing files.
+    let err = init_project(&InitInput {
+        target_dir: &proj_dir,
+        project_id: "2026-099-client-a",
+        title: "Again",
+        client: "Client A",
+        visibility: "nda_private",
+        embargo_until: "tbd",
+        generated_at_override: Some("2026-12-30T13:00:00+09:00"),
+    })
+    .unwrap_err();
+    assert!(err.contains("refusing to overwrite"));
+
+    // Invalid visibility and control chars must be rejected.
+    let bad_vis = init_project(&InitInput {
+        target_dir: &root.join("bad-vis"),
+        project_id: "p1",
+        title: "T",
+        client: "C",
+        visibility: "internal",
+        embargo_until: "none",
+        generated_at_override: None,
+    });
+    assert!(bad_vis.is_err());
+
+    let bad_ctrl = init_project(&InitInput {
+        target_dir: &root.join("bad-ctrl"),
+        project_id: "p1\nevil: true",
+        title: "T",
+        client: "C",
+        visibility: "nda_private",
+        embargo_until: "none",
+        generated_at_override: None,
+    });
+    assert!(bad_ctrl.is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn regression_lock_identity_guard_against_master_and_timelapse() {
+    let dir = temp_dir("lock-identity");
+    let out_json = dir.join("prov.json");
+    let lock_path = dir.join("prov.json.lock");
+    fs::write(&lock_path, b"master-bytes").unwrap();
+    let other_master = dir.join("other.png");
+    fs::write(
+        &other_master,
+        build_synthetic_png(16, 16, 6, Some(300), None, false, None),
+    )
+    .unwrap();
+
+    let project = parse_project(
+        r#"
+type: Project
+project_id: "proj-lock-id"
+title: "Lock Identity Test"
+client: "Client"
+status: "wip"
+visibility: "private"
+embargo_until: "none"
+"#,
+    )
+    .unwrap();
+
+    // Case 1: --master points to <out>.lock.
+    let err_master = record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "rough",
+        master_path: &lock_path,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T13:00:00+09:00"),
+        out_path: &out_json,
+    })
+    .unwrap_err();
+    assert!(err_master.contains("same file as --master"));
+
+    // Case 2: --timelapse points to <out>.lock.
+    let err_tl = record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "rough",
+        master_path: &other_master,
+        timelapse_path: Some(&lock_path),
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T13:00:00+09:00"),
+        out_path: &out_json,
+    })
+    .unwrap_err();
+    assert!(err_tl.contains("same file as --timelapse"));
+
+    assert_eq!(fs::read(&lock_path).unwrap(), b"master-bytes");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_init_review_fixes_roundtrip_symlink_public_ctrl_and_wrapper() {
+    use creator_preflight::init::{init_project, InitInput};
+    use creator_preflight::okf::{load_project, load_rights};
+
+    let root = temp_dir("init-fixes");
+
+    // 1. Escaped quote + hash comment round-trip.
+    let hash_dir = root.join("hash-title");
+    init_project(&InitInput {
+        target_dir: &hash_dir,
+        project_id: "2026-hash",
+        title: "a\" # b",
+        client: "c\\d",
+        visibility: "public",
+        embargo_until: "none",
+        generated_at_override: Some("2026-12-30T13:45:00+09:00"),
+    })
+    .unwrap();
+    let project = load_project(&hash_dir.join("meta/project.okf.yaml")).unwrap();
+    let rights = load_rights(&hash_dir.join("meta/rights.okf.yaml")).unwrap();
+    assert_eq!(project.title, "a\" # b");
+    assert_eq!(project.client, "c\\d");
+
+    // 2. --visibility public --embargo-until none must be allowed by generated rights.
+    let verdict =
+        verify_embargo(&project, Some(&rights), Some("2026-12-30T13:46:00+09:00")).unwrap();
+    assert!(
+        verdict.allowed,
+        "expected public/none project to be allowed"
+    );
+
+    // 3. Control characters in --embargo-until and --generated-at must be rejected.
+    assert!(init_project(&InitInput {
+        target_dir: &root.join("ctrl-emb"),
+        project_id: "p-ctrl-1",
+        title: "T",
+        client: "C",
+        visibility: "nda_private",
+        embargo_until: "\n2027-03-01T00:00:00+09:00",
+        generated_at_override: None,
+    })
+    .is_err());
+    assert!(init_project(&InitInput {
+        target_dir: &root.join("ctrl-gen"),
+        project_id: "p-ctrl-2",
+        title: "T",
+        client: "C",
+        visibility: "nda_private",
+        embargo_until: "none",
+        generated_at_override: Some("2026-12-30T13:45:00+09:00\n"),
+    })
+    .is_err());
+
+    // 4. Symlink target with trailing slash and child under symlink must both fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_dir = root.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = root.join("sym");
+        symlink(&real_dir, &sym_dir).unwrap();
+
+        let err_slash = init_project(&InitInput {
+            target_dir: std::path::Path::new(&format!("{}/", sym_dir.display())),
+            project_id: "p-sym-slash",
+            title: "T",
+            client: "C",
+            visibility: "nda_private",
+            embargo_until: "none",
+            generated_at_override: None,
+        })
+        .unwrap_err();
+        assert!(err_slash.contains("symlink"));
+
+        let err_child = init_project(&InitInput {
+            target_dir: &sym_dir.join("child"),
+            project_id: "p-sym-child",
+            title: "T",
+            client: "C",
+            visibility: "nda_private",
+            embargo_until: "none",
+            generated_at_override: None,
+        })
+        .unwrap_err();
+        assert!(err_child.contains("symlink"));
+        assert!(!real_dir.join("meta").exists());
+        assert!(!real_dir.join("child").exists());
+
+        let dotdot_sym = root.join("missing").join("..").join("sym").join("child");
+        let err_dotdot = init_project(&InitInput {
+            target_dir: &dotdot_sym,
+            project_id: "p-sym-dotdot",
+            title: "T",
+            client: "C",
+            visibility: "nda_private",
+            embargo_until: "none",
+            generated_at_override: None,
+        })
+        .unwrap_err();
+        assert!(err_dotdot.contains(".."));
+        assert!(!real_dir.join("child").exists());
+    }
+
+    // 5. Desktop wrapper check-delivery.sh must check ALL args and fail if 2nd file fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.join("stub-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let stub = bin_dir.join("creator-preflight");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *bad.png) exit 1;; esac; done\nexit 0\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).unwrap();
+
+        let ok_file = root.join("ok.png");
+        let bad_file = root.join("bad.png");
+        fs::write(&ok_file, b"ok").unwrap();
+        fs::write(&bad_file, b"bad").unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let status = Command::new("sh")
+            .arg(hash_dir.join("scripts/check-delivery.sh"))
+            .arg(&ok_file)
+            .arg(&bad_file)
+            .env("PATH", format!("{}:{}", bin_dir.display(), orig_path))
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

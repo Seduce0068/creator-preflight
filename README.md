@@ -52,3 +52,17 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
+
+## Phase 2: 案件初期化 & 連携ヘルパー
+
+```bash
+# 5. 3層ハイブリッド Git 構成 + OKF テンプレート + ワンクリックラッパーを一括生成
+creator-preflight init projects/2026-001-client-a \
+  --project-id 2026-001-client-a \
+  --title "Client A Key Visual" \
+  --client "Client A" \
+  --visibility nda_private \
+  --embargo-until 2027-03-01T00:00:00+09:00
+```
+
+- `docs/integrations.md`: `public-sync`・`policy-guard`・デスクトップ右クリック/ドラッグ＆ドロップ連携ガイド。
