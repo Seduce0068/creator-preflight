@@ -393,14 +393,7 @@ fn cmd_export_public(args: &[String]) -> i32 {
             0
         }
         Err((code, msg)) => {
-            if json {
-                println!(
-                    "{{\n  \"status\": \"error\",\n  \"code\": {code},\n  \"error\": \"{}\"\n}}",
-                    creator_preflight::checks::json_escape(&msg)
-                );
-            } else {
-                eprintln!("error: {msg}");
-            }
+            eprintln!("error: {msg}");
             code
         }
     }

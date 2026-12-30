@@ -7,7 +7,7 @@ use crate::image_inspect::{
     ImageFormat,
 };
 use crate::okf::{ProjectManifest, RightsRecord};
-use crate::safety::{atomic_write_new, is_symlink, same_file_identity};
+use crate::safety::{atomic_write_new, is_symlink, same_file_identity, sanitize_human_text};
 use crate::sha256::sha256_bytes_hex;
 use std::env;
 use std::fs;
@@ -312,10 +312,10 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
 }
 
 pub fn format_export_human(res: &ExportResult) -> String {
+    let out_path = res.output_path.to_string_lossy();
     format!(
-        "[OK] exported {} ({} bytes -> {} bytes, stripped {} metadata chunks/segments)",
-        res.output_path.display(),
-        res.input_bytes,
+        "[OK] exported {} ({} bytes, stripped {} metadata chunks/segments)",
+        sanitize_human_text(&out_path),
         res.output_bytes,
         res.removed_chunks
     )
@@ -329,7 +329,7 @@ pub fn format_export_json(res: &ExportResult) -> String {
         res.input_bytes,
         res.output_bytes,
         res.removed_chunks,
-        res.input_sha256,
-        res.output_sha256
+        json_escape(&res.input_sha256),
+        json_escape(&res.output_sha256)
     )
 }
