@@ -88,12 +88,12 @@ done
 ### 導入済みルール
 
 1. **`masters/` 破壊保護（`creatorMasterWrite`）**: [Seduce0068/policy-guard#75](https://github.com/Seduce0068/policy-guard/pull/75) でマージ済み（`e71115b03258beb6f7dfce3132d3b60053307b81`）。
-   - **対象判定（誤検知対策）**: プロジェクト直下の `meta/project.okf.yaml` が通常ファイルで `type: Project` かつ `generated.by: "creator-preflight"` の場合のみ有効。解決後パス（symlink・`..` 展開後）がそのプロジェクトの `masters/` 配下を指す書き込み・削除・移動・属性変更・破壊的 git 操作を無条件に `deny`（`humanApproved` / `recoverable` では解除不可、読み取り専用アクセスや無関係な `masters/` は `allow`）。
-   - **適用範囲の注意**: shell コマンド経由の hook（出力リダイレクト、`rm`/`mv`/`cp`/`install`/`ln`/`touch`/`mkdir`/`tee`/`truncate`/`shred`/`dd of=`/`chmod`/`chown`/`chgrp`/in-place `sed`・`perl`、および `git rm`/`mv`/`restore`/`checkout`/`clean`）が対象です。任意のインタプリタスクリプトや非 shell ファイル編集ツールは hook の対象外のため、`git lfs lock` や OS 側の読み取り専用権限と併用してください。
+   - **対象判定（誤検知対策）**: プロジェクト直下の `meta/project.okf.yaml` が通常ファイル（非 symlink）で `type: Project` かつ `generated.by: "creator-preflight"` の場合のみ有効。解決後パス（symlink・`..` 展開後）がそのプロジェクトの `masters/` 配下を指す書き込み・削除・移動・属性変更・破壊的 git 操作を無条件に `deny`（`humanApproved` / `recoverable` では解除不可、読み取り専用アクセスや無関係な `masters/` は `allow`）。
+   - **適用範囲の注意**: shell コマンド経由の hook（出力リダイレクト、`rm`/`unlink`/`rmdir`/`mv`/`cp`/`install`/`ln`/`touch`/`mkdir`/`tee`/`truncate`/`shred`/`dd of=`/`chmod`/`chown`/`chgrp`/in-place `sed`・`perl`、および `git rm`/`mv`/`restore`/`checkout`/`clean`〈`--cached` / `--staged` 単独・dry-run は除外〉）が対象です。任意のインタプリタスクリプトや非 shell ファイル編集ツールは hook の対象外のため、`git lfs lock` や OS 側の読み取り専用権限と併用してください。
 
 ### 今後の連携案
 
-2. **未検品ファイルの対外送信保護**: メール添付・Drive 共有・外部アップロード等の対外送信前に
+1. **未検品ファイルの対外送信保護**: メール添付・Drive 共有・外部アップロード等の対外送信前に
    `creator-preflight check` の終了コード `0` 証跡がない場合は `forceAsk` または `deny`。
 
 ## 5. 次の拡張候補（Phase 3）
