@@ -1174,3 +1174,139 @@ embargo_until: "none"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_creates_three_layer_project_and_passes_okf_loaders() {
+    use creator_preflight::init::{init_project, InitInput};
+    use creator_preflight::okf::{load_project, load_rights, load_whitelist};
+
+    let root = temp_dir("init-project");
+    let proj_dir = root.join("client-a-kv");
+
+    let report = init_project(&InitInput {
+        target_dir: &proj_dir,
+        project_id: "2026-099-client-a",
+        title: "Client A \"KV\" Project",
+        client: "Client A",
+        visibility: "nda_private",
+        embargo_until: "2027-06-01T00:00:00+09:00",
+        generated_at_override: Some("2026-12-30T13:00:00+09:00"),
+    })
+    .unwrap();
+    assert_eq!(report.created_dirs.len(), 6);
+    assert_eq!(report.created_files.len(), 9);
+
+    for d in ["masters", "work", "dist", "public", "meta", "scripts"] {
+        assert!(proj_dir.join(d).is_dir());
+    }
+    assert!(proj_dir.join(".gitattributes").is_file());
+    assert!(proj_dir.join(".gitignore").is_file());
+    assert!(proj_dir.join("scripts/check-delivery.sh").is_file());
+    assert!(proj_dir.join("scripts/check-delivery.ps1").is_file());
+
+    let project = load_project(&proj_dir.join("meta/project.okf.yaml")).unwrap();
+    let rights = load_rights(&proj_dir.join("meta/rights.okf.yaml")).unwrap();
+    let whitelist = load_whitelist(&proj_dir.join("meta/assets-whitelist.okf.yaml")).unwrap();
+    assert_eq!(project.project_id, "2026-099-client-a");
+    assert_eq!(rights.project_id, "2026-099-client-a");
+    assert_eq!(whitelist.assets.len(), 1);
+
+    // nda_private project must fail closed in embargo gate.
+    let verdict =
+        verify_embargo(&project, Some(&rights), Some("2028-01-01T00:00:00+09:00")).unwrap();
+    assert!(!verdict.allowed);
+
+    // Re-running init on the same dir must refuse to overwrite existing files.
+    let err = init_project(&InitInput {
+        target_dir: &proj_dir,
+        project_id: "2026-099-client-a",
+        title: "Again",
+        client: "Client A",
+        visibility: "nda_private",
+        embargo_until: "tbd",
+        generated_at_override: Some("2026-12-30T13:00:00+09:00"),
+    })
+    .unwrap_err();
+    assert!(err.contains("refusing to overwrite"));
+
+    // Invalid visibility and control chars must be rejected.
+    let bad_vis = init_project(&InitInput {
+        target_dir: &root.join("bad-vis"),
+        project_id: "p1",
+        title: "T",
+        client: "C",
+        visibility: "internal",
+        embargo_until: "none",
+        generated_at_override: None,
+    });
+    assert!(bad_vis.is_err());
+
+    let bad_ctrl = init_project(&InitInput {
+        target_dir: &root.join("bad-ctrl"),
+        project_id: "p1\nevil: true",
+        title: "T",
+        client: "C",
+        visibility: "nda_private",
+        embargo_until: "none",
+        generated_at_override: None,
+    });
+    assert!(bad_ctrl.is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn regression_lock_identity_guard_against_master_and_timelapse() {
+    let dir = temp_dir("lock-identity");
+    let out_json = dir.join("prov.json");
+    let lock_path = dir.join("prov.json.lock");
+    fs::write(&lock_path, b"master-bytes").unwrap();
+    let other_master = dir.join("other.png");
+    fs::write(
+        &other_master,
+        build_synthetic_png(16, 16, 6, Some(300), None, false, None),
+    )
+    .unwrap();
+
+    let project = parse_project(
+        r#"
+type: Project
+project_id: "proj-lock-id"
+title: "Lock Identity Test"
+client: "Client"
+status: "wip"
+visibility: "private"
+embargo_until: "none"
+"#,
+    )
+    .unwrap();
+
+    // Case 1: --master points to <out>.lock.
+    let err_master = record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "rough",
+        master_path: &lock_path,
+        timelapse_path: None,
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T13:00:00+09:00"),
+        out_path: &out_json,
+    })
+    .unwrap_err();
+    assert!(err_master.contains("same file as --master"));
+
+    // Case 2: --timelapse points to <out>.lock.
+    let err_tl = record_provenance(&ProvenanceInput {
+        project: &project,
+        tag: "rough",
+        master_path: &other_master,
+        timelapse_path: Some(&lock_path),
+        tool_label: None,
+        recorded_at_override: Some("2026-12-30T13:00:00+09:00"),
+        out_path: &out_json,
+    })
+    .unwrap_err();
+    assert!(err_tl.contains("same file as --timelapse"));
+
+    assert_eq!(fs::read(&lock_path).unwrap(), b"master-bytes");
+    let _ = fs::remove_dir_all(&dir);
+}
