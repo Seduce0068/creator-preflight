@@ -260,13 +260,7 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
     let mut created_files: Vec<String> = Vec::new();
 
     if !input.target_dir.exists() {
-        fs::create_dir_all(input.target_dir).map_err(|e| {
-            format!(
-                "failed to create project directory '{}': {e}",
-                sanitize_human_text(&input.target_dir.display().to_string())
-            )
-        })?;
-        created_dir_paths.push(input.target_dir.to_path_buf());
+        create_dirs_tracking_new(input.target_dir, &mut created_dir_paths)?;
     }
 
     for rel in dirs {
@@ -324,12 +318,45 @@ pub fn init_project(input: &InitInput<'_>) -> Result<InitReport, String> {
     })
 }
 
+fn create_dirs_tracking_new(target: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut to_create: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(target);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        to_create.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    for dir in to_create.into_iter().rev() {
+        if let Err(e) = fs::create_dir(&dir) {
+            rollback_init(&[], created);
+            return Err(format!(
+                "failed to create project directory '{}': {e}",
+                sanitize_human_text(&dir.display().to_string())
+            ));
+        }
+        created.push(dir);
+    }
+    Ok(())
+}
+
 fn rollback_init(files: &[PathBuf], dirs: &[PathBuf]) {
     for f in files.iter().rev() {
-        let _ = fs::remove_file(f);
+        if let Err(e) = fs::remove_file(f) {
+            eprintln!(
+                "[WARN] rollback failed to remove file '{}': {e}",
+                sanitize_human_text(&f.display().to_string())
+            );
+        }
     }
     for d in dirs.iter().rev() {
-        let _ = fs::remove_dir(d);
+        if let Err(e) = fs::remove_dir(d) {
+            eprintln!(
+                "[WARN] rollback failed to remove directory '{}': {e}",
+                sanitize_human_text(&d.display().to_string())
+            );
+        }
     }
 }
 
@@ -522,5 +549,71 @@ fn sanitize_prefix(project_id: &str) -> String {
         "work".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("cpf-init-unit-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn create_dirs_tracking_new_records_and_rolls_back_ancestors() {
+        let root = test_root("ancestors");
+        let deep = root.join("a").join("b").join("project");
+        let mut created = Vec::new();
+        create_dirs_tracking_new(&deep, &mut created).unwrap();
+        assert_eq!(created.len(), 3);
+        assert_eq!(created[0], root.join("a"));
+        assert_eq!(created[1], root.join("a").join("b"));
+        assert_eq!(created[2], deep);
+
+        let marker = deep.join("marker.txt");
+        fs::write(&marker, b"partial").unwrap();
+        rollback_init(&[marker], &created);
+
+        assert!(!deep.exists());
+        assert!(!root.join("a").join("b").exists());
+        assert!(!root.join("a").exists());
+        assert!(root.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_dirs_tracking_new_rolls_back_on_existing_file_parent() {
+        let root = test_root("parent-file");
+        let file = root.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        let target = file.join("child").join("project");
+        let mut created = Vec::new();
+        let err = create_dirs_tracking_new(&target, &mut created).unwrap_err();
+        assert!(err.contains("failed to create project directory"));
+        assert!(created.is_empty());
+        assert!(file.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_init_continues_after_missing_entry() {
+        let root = test_root("missing-entry");
+        let dir = root.join("d");
+        fs::create_dir(&dir).unwrap();
+        let missing_file = dir.join("already-gone.txt");
+        rollback_init(&[missing_file], std::slice::from_ref(&dir));
+        assert!(!dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
