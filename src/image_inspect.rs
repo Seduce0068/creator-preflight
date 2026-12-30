@@ -112,7 +112,10 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
         let payload_end = payload_start
             .checked_add(len)
             .ok_or_else(|| "PNG chunk length overflow".to_string())?;
-        if payload_end + 4 > data.len() {
+        let chunk_end = payload_end
+            .checked_add(4)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        if chunk_end > data.len() {
             return Err("truncated PNG chunk".to_string());
         }
 
@@ -193,7 +196,7 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
                     return Err("invalid PNG IEND chunk (non-empty payload)".to_string());
                 }
                 seen_iend = true;
-                pos = payload_end + 4;
+                pos = chunk_end;
                 if pos < data.len() {
                     let trailing = &data[pos..];
                     if let Some(detail) = scan_sensitive_bytes(trailing) {
@@ -210,7 +213,7 @@ fn inspect_png(data: &[u8]) -> Result<ImageInfo, String> {
             _ => {}
         }
 
-        pos = payload_end + 4;
+        pos = chunk_end;
     }
 
     if !seen_ihdr || !seen_iend || width_px == 0 || height_px == 0 {

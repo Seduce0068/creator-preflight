@@ -2,6 +2,10 @@
 //!
 //! Enables iPadOS / iOS Safari (and any browser) to inspect PNG / JPEG / PSD bytes
 //! 100% locally in memory with zero server uploads (NDA-safe).
+//!
+//! Scope note: this API inspects image headers, CRC/structure, and embedded metadata only.
+//! It does not evaluate project `rights.okf.yaml`, embargo windows, or `deliverables` specs;
+//! the C-ABI return codes are `0` (parsed OK) and `1` (error), distinct from the CLI `0`/`1`/`2`.
 
 use crate::checks::json_escape;
 use crate::image_inspect::inspect_bytes;
@@ -42,36 +46,48 @@ pub fn inspect_bytes_json(data: &[u8]) -> String {
 #[cfg(target_arch = "wasm32")]
 mod ffi {
     use super::inspect_bytes_json;
+    use std::alloc::{alloc, dealloc, Layout};
     use std::cell::RefCell;
 
     thread_local! {
         static LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// Allocate `len` bytes with 1-byte alignment in Wasm linear memory.
+    ///
+    /// Returns null if `len == 0`, exceeds `isize::MAX`, or allocation fails.
+    /// Callers must free each non-null pointer exactly once with `cpf_dealloc(ptr, len)`.
     #[no_mangle]
     pub extern "C" fn cpf_alloc(len: usize) -> *mut u8 {
-        if len == 0 {
+        if len == 0 || len > isize::MAX as usize {
             return std::ptr::null_mut();
         }
-        let mut buf = Vec::<u8>::with_capacity(len);
-        let ptr = buf.as_mut_ptr();
-        std::mem::forget(buf);
-        ptr
+        let Ok(layout) = Layout::from_size_align(len, 1) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `layout` has non-zero size (`len > 0`) and alignment `1`.
+        unsafe { alloc(layout) }
     }
 
+    /// Deallocate a buffer returned by `cpf_alloc(len)`.
+    ///
     /// # Safety
-    /// `ptr` must have been returned by `cpf_alloc(len)` and not yet deallocated.
+    /// `ptr` must have been returned by `cpf_alloc(len)` with the exact same `len`
+    /// and must not have been deallocated already.
     #[no_mangle]
     pub unsafe extern "C" fn cpf_dealloc(ptr: *mut u8, len: usize) {
-        if ptr.is_null() || len == 0 {
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
             return;
         }
-        let _ = Vec::from_raw_parts(ptr, 0, len);
+        if let Ok(layout) = Layout::from_size_align(len, 1) {
+            // SAFETY: caller guarantees `ptr` was allocated with this exact `layout` and freed once.
+            dealloc(ptr, layout);
+        }
     }
 
-    /// Inspect `len` bytes starting at `ptr` and store the UTF-8 JSON report in the result buffer.
+    /// Inspect `len` bytes starting at `ptr` and store the UTF-8 JSON report in `LAST_RESULT`.
     ///
-    /// Returns `0` when the image parses cleanly, or `1` when inspection reports an error.
+    /// Returns `0` when the image parses cleanly, or `1` on inspection error.
     ///
     /// # Safety
     /// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
@@ -86,6 +102,7 @@ mod ffi {
             });
             return 1;
         } else {
+            // SAFETY: caller guarantees `ptr` is non-null and valid for `len` bytes.
             std::slice::from_raw_parts(ptr, len)
         };
         let json = inspect_bytes_json(slice);
@@ -100,11 +117,19 @@ mod ffi {
         code
     }
 
+    /// Pointer to the UTF-8 JSON bytes from the most recent `cpf_inspect_bytes` call.
+    ///
+    /// Contract:
+    /// - Copy bytes before calling `cpf_inspect_bytes` again (the next call replaces/drops the buffer).
+    /// - Do **not** pass this pointer to `cpf_dealloc`.
+    /// - Before any `cpf_inspect_bytes` call, `cpf_result_len()` is `0` and this may return a
+    ///   non-null dangling pointer (`0x1`).
     #[no_mangle]
     pub extern "C" fn cpf_result_ptr() -> *const u8 {
         LAST_RESULT.with(|r| r.borrow().as_ptr())
     }
 
+    /// Byte length of the UTF-8 JSON report from the most recent `cpf_inspect_bytes` call.
     #[no_mangle]
     pub extern "C" fn cpf_result_len() -> usize {
         LAST_RESULT.with(|r| r.borrow().len())
@@ -146,6 +171,18 @@ mod tests {
         assert!(ok.contains("\"height_px\":8"));
 
         let err = inspect_bytes_json(b"not-an-image");
+        assert!(err.starts_with("{\"status\":\"error\""), "got: {err}");
+    }
+
+    #[test]
+    fn inspect_bytes_json_rejects_crafted_png_chunk_len_overflow_without_panic() {
+        let mut crafted = Vec::with_capacity(32);
+        crafted.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        crafted.extend_from_slice(&0xFFFF_FFECu32.to_be_bytes());
+        crafted.extend_from_slice(b"IHDR");
+        crafted.extend_from_slice(&[0u8; 16]);
+
+        let err = inspect_bytes_json(&crafted);
         assert!(err.starts_with("{\"status\":\"error\""), "got: {err}");
     }
 }
