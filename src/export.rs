@@ -1,5 +1,6 @@
 //! Copy-on-Write public export with embargo gate, atomic no-clobber write, and metadata stripping.
 
+use crate::checks::json_escape;
 use crate::embargo::verify_embargo;
 use crate::image_inspect::{
     inspect_bytes, is_jpeg_metadata_marker, is_png_metadata_chunk, scan_jpeg_entropy_to_marker,
@@ -7,6 +8,7 @@ use crate::image_inspect::{
 };
 use crate::okf::{ProjectManifest, RightsRecord};
 use crate::safety::{atomic_write_new, is_symlink, same_file_identity};
+use crate::sha256::sha256_bytes_hex;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +16,10 @@ use std::path::{Component, Path, PathBuf};
 pub struct ExportResult {
     pub output_path: PathBuf,
     pub removed_chunks: usize,
+    pub input_bytes: usize,
     pub output_bytes: usize,
+    pub input_sha256: String,
+    pub output_sha256: String,
 }
 
 pub fn export_public(
@@ -104,7 +109,10 @@ pub fn export_public(
     Ok(ExportResult {
         output_path,
         removed_chunks,
+        input_bytes: raw.len(),
         output_bytes: cleaned.len(),
+        input_sha256: sha256_bytes_hex(&raw),
+        output_sha256: sha256_bytes_hex(&cleaned),
     })
 }
 
@@ -301,4 +309,27 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
     }
 
     Ok((out, removed))
+}
+
+pub fn format_export_human(res: &ExportResult) -> String {
+    format!(
+        "[OK] exported {} ({} bytes -> {} bytes, stripped {} metadata chunks/segments)",
+        res.output_path.display(),
+        res.input_bytes,
+        res.output_bytes,
+        res.removed_chunks
+    )
+}
+
+pub fn format_export_json(res: &ExportResult) -> String {
+    let out_path = res.output_path.to_string_lossy();
+    format!(
+        "{{\n  \"status\": \"ok\",\n  \"output_path\": \"{}\",\n  \"input_bytes\": {},\n  \"output_bytes\": {},\n  \"removed_chunks\": {},\n  \"input_sha256\": \"{}\",\n  \"output_sha256\": \"{}\"\n}}",
+        json_escape(&out_path),
+        res.input_bytes,
+        res.output_bytes,
+        res.removed_chunks,
+        res.input_sha256,
+        res.output_sha256
+    )
 }

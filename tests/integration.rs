@@ -1515,3 +1515,53 @@ fn regression_init_visibility_rights_and_enotdir() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn export_public_json_reports_digests_and_counts() {
+    let dir = temp_dir("export_json");
+    let proj = dir.join("project.okf.yaml");
+    let proj_yaml = include_str!("../templates/project.okf.yaml")
+        .replace("visibility: \"nda_private\"", "visibility: \"public\"")
+        .replace(
+            "embargo_until: \"2027-03-01T00:00:00+09:00\"",
+            "embargo_until: \"none\"",
+        );
+    fs::write(&proj, proj_yaml).unwrap();
+    let in_dir = dir.join("dist");
+    fs::create_dir_all(&in_dir).unwrap();
+    let in_file = in_dir.join("src.png");
+    let png = build_synthetic_png(64, 64, 6, Some(72), Some(b"Author\0Secret"), true, None);
+    fs::write(&in_file, &png).unwrap();
+    let out_dir = dir.join("public");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_creator-preflight"))
+        .args([
+            "export-public",
+            proj.to_str().unwrap(),
+            "--input",
+            in_file.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"status\": \"ok\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"input_bytes\": "), "stdout: {stdout}");
+    assert!(stdout.contains("\"output_bytes\": "), "stdout: {stdout}");
+    assert!(stdout.contains("\"removed_chunks\": "), "stdout: {stdout}");
+    let in_hex = creator_preflight::sha256::sha256_bytes_hex(&png);
+    let out_bytes = fs::read(out_dir.join("src.png")).unwrap();
+    let out_hex = creator_preflight::sha256::sha256_bytes_hex(&out_bytes);
+    assert!(stdout.contains(&format!("\"input_sha256\": \"{in_hex}\"")));
+    assert!(stdout.contains(&format!("\"output_sha256\": \"{out_hex}\"")));
+    assert_ne!(in_hex, out_hex);
+    let _ = fs::remove_dir_all(&dir);
+}
