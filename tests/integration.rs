@@ -708,6 +708,8 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
     assert_eq!(jpg_ok.removed_chunks, 3);
     let jpg_after = inspect_file(&jpg_ok.output_path).unwrap();
     assert_eq!(jpg_ok.format.as_str(), "jpeg");
+    assert_eq!(jpg_ok.width, 1600);
+    assert_eq!(jpg_ok.height, 900);
     assert_eq!(jpg_ok.width, jpg_after.width_px);
     assert_eq!(jpg_ok.height, jpg_after.height_px);
     assert_eq!(
@@ -720,6 +722,8 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
         jpg_json.contains("\"format\": \"jpeg\""),
         "json: {jpg_json}"
     );
+    assert!(jpg_json.contains("\"width\": 1600"), "json: {jpg_json}");
+    assert!(jpg_json.contains("\"height\": 900"), "json: {jpg_json}");
     assert!(
         jpg_json.contains(&format!("\"bytes_saved\": {}", jpg_ok.bytes_saved)),
         "json: {jpg_json}"
