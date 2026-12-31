@@ -15,9 +15,13 @@ use std::path::{Component, Path, PathBuf};
 
 pub struct ExportResult {
     pub output_path: PathBuf,
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
     pub removed_chunks: usize,
     pub input_bytes: usize,
     pub output_bytes: usize,
+    pub bytes_saved: usize,
     pub input_sha256: String,
     pub output_sha256: String,
 }
@@ -106,11 +110,17 @@ pub fn export_public(
 
     atomic_write_new(&output_path, &cleaned).map_err(|e| (2, e))?;
 
+    let input_bytes = raw.len();
+    let output_bytes = cleaned.len();
     Ok(ExportResult {
         output_path,
+        format: info.format,
+        width: info.width_px,
+        height: info.height_px,
         removed_chunks,
-        input_bytes: raw.len(),
-        output_bytes: cleaned.len(),
+        input_bytes,
+        output_bytes,
+        bytes_saved: input_bytes.saturating_sub(output_bytes),
         input_sha256: sha256_bytes_hex(&raw),
         output_sha256: sha256_bytes_hex(&cleaned),
     })
@@ -324,10 +334,14 @@ pub fn format_export_human(res: &ExportResult) -> String {
 pub fn format_export_json(res: &ExportResult) -> String {
     let out_path = res.output_path.to_string_lossy();
     format!(
-        "{{\n  \"status\": \"ok\",\n  \"output_path\": \"{}\",\n  \"input_bytes\": {},\n  \"output_bytes\": {},\n  \"removed_chunks\": {},\n  \"input_sha256\": \"{}\",\n  \"output_sha256\": \"{}\"\n}}",
+        "{{\n  \"status\": \"ok\",\n  \"output_path\": \"{}\",\n  \"format\": \"{}\",\n  \"width\": {},\n  \"height\": {},\n  \"input_bytes\": {},\n  \"output_bytes\": {},\n  \"bytes_saved\": {},\n  \"removed_chunks\": {},\n  \"input_sha256\": \"{}\",\n  \"output_sha256\": \"{}\"\n}}",
         json_escape(&out_path),
+        res.format.as_str(),
+        res.width,
+        res.height,
         res.input_bytes,
         res.output_bytes,
+        res.bytes_saved,
         res.removed_chunks,
         json_escape(&res.input_sha256),
         json_escape(&res.output_sha256)

@@ -1563,12 +1563,22 @@ fn export_public_json_reports_digests_and_counts() {
     let out_bytes = fs::read(out_dir.join("src.png")).unwrap();
     let out_hex = creator_preflight::sha256::sha256_bytes_hex(&out_bytes);
     assert!(stdout.contains("\"status\": \"ok\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"format\": \"png\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"width\": 64"), "stdout: {stdout}");
+    assert!(stdout.contains("\"height\": 64"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!("\"input_bytes\": {}", png.len())),
         "stdout: {stdout}"
     );
     assert!(
         stdout.contains(&format!("\"output_bytes\": {}", out_bytes.len())),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "\"bytes_saved\": {}",
+            png.len().saturating_sub(out_bytes.len())
+        )),
         "stdout: {stdout}"
     );
     assert!(
