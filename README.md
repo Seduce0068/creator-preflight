@@ -84,3 +84,21 @@ cargo build --lib --release --target wasm32-unknown-unknown --locked
 ```
 
 Safari 向け呼び出し例・C-ABI 契約は `docs/wasm-safari-guide.md`、変更履歴は `CHANGELOG.md` を参照してください。
+
+### 配布物のダウンロード & SHA-256 検証（`v0.1.0`）
+
+最新リリース: [Seduce0068/creator-preflight v0.1.0](https://github.com/Seduce0068/creator-preflight/releases/tag/v0.1.0)
+
+```bash
+# macOS (Apple Silicon / Intel)
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# Linux (x86_64 / aarch64)
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\creator-preflight-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+# 出力されたハッシュ値を SHA256SUMS.txt の該当行と照合してください
+```
