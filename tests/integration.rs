@@ -707,6 +707,23 @@ fn export_public_enforces_cow_embargo_and_strips_metadata() {
     .unwrap();
     assert_eq!(jpg_ok.removed_chunks, 3);
     let jpg_after = inspect_file(&jpg_ok.output_path).unwrap();
+    assert_eq!(jpg_ok.format.as_str(), "jpeg");
+    assert_eq!(jpg_ok.width, jpg_after.width_px);
+    assert_eq!(jpg_ok.height, jpg_after.height_px);
+    assert_eq!(
+        jpg_ok.bytes_saved,
+        jpg_ok.input_bytes.saturating_sub(jpg_ok.output_bytes)
+    );
+    assert!(jpg_ok.bytes_saved > 0);
+    let jpg_json = creator_preflight::export::format_export_json(&jpg_ok);
+    assert!(
+        jpg_json.contains("\"format\": \"jpeg\""),
+        "json: {jpg_json}"
+    );
+    assert!(
+        jpg_json.contains(&format!("\"bytes_saved\": {}", jpg_ok.bytes_saved)),
+        "json: {jpg_json}"
+    );
     assert!(
         jpg_after.metadata_findings.is_empty(),
         "expected clean exported JPEG, got: {:?}",
