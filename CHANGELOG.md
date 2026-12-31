@@ -4,6 +4,9 @@ All notable changes to `creator-preflight` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`export-public --json` dimensions & byte savings (#24, #25)**: added `format`, `width`, `height`, and `bytes_saved` to `ExportResult` and the JSON verification report (preserving all existing keys and error contracts); documented the updated field list in `README.md`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
