@@ -553,7 +553,6 @@ fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {
     None
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,7 +566,10 @@ mod tests {
     #[test]
     fn inspect_bytes_rejects_unknown_header() {
         let err = inspect_bytes(b"NOTANIMAGE").unwrap_err();
-        assert!(err.contains("unsupported or corrupted"), "unexpected error: {err}");
+        assert!(
+            err.contains("unsupported or corrupted"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -578,7 +580,10 @@ mod tests {
         data.extend_from_slice(b"IHDR");
         data.extend_from_slice(&[0u8; 5]); // truncated payload
         let err = inspect_bytes(&data).unwrap_err();
-        assert!(err.contains("truncated PNG chunk") || err.contains("overflow"), "unexpected error: {err}");
+        assert!(
+            err.contains("truncated PNG chunk") || err.contains("overflow"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -600,7 +605,10 @@ mod tests {
     #[test]
     fn inspect_jpeg_rejects_soi_only() {
         let err = inspect_bytes(&[0xFF, 0xD8]).unwrap_err();
-        assert!(err.contains("SOF") || err.contains("missing") || err.contains("corrupted"), "unexpected error: {err}");
+        assert!(
+            err.contains("SOF") || err.contains("missing") || err.contains("corrupted"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -608,7 +616,10 @@ mod tests {
         // SOI + APP0 marker but truncated length/payload.
         let data = [0xFF, 0xD8, 0xFF, 0xE0, 0x00];
         let err = inspect_bytes(&data).unwrap_err();
-        assert!(err.contains("truncated") || err.contains("corrupted") || err.contains("segment"), "unexpected error: {err}");
+        assert!(
+            err.contains("truncated") || err.contains("corrupted") || err.contains("segment"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -617,6 +628,9 @@ mod tests {
         let mut data = b"8BPS".to_vec();
         data.extend_from_slice(&[0u8; 22]); // total 26, passes sniff but PSD parser needs more
         let err = inspect_bytes(&data).unwrap_err();
-        assert!(err.contains("truncated PSD") || err.contains("header") || err.contains("unsupported"), "unexpected error: {err}");
+        assert!(
+            err.contains("truncated PSD") || err.contains("header") || err.contains("unsupported"),
+            "unexpected error: {err}"
+        );
     }
 }
