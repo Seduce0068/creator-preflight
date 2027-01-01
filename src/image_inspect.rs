@@ -552,3 +552,71 @@ fn scan_sensitive_bytes(bytes: &[u8]) -> Option<String> {
     }
     None
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_bytes_rejects_empty_input() {
+        let err = inspect_bytes(&[]).unwrap_err();
+        assert!(err.contains("empty"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_bytes_rejects_unknown_header() {
+        let err = inspect_bytes(b"NOTANIMAGE").unwrap_err();
+        assert!(err.contains("unsupported or corrupted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_png_rejects_truncated_chunk() {
+        // Valid PNG signature + IHDR length declares 13 but payload/CRC are cut short.
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes()); // length
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&[0u8; 5]); // truncated payload
+        let err = inspect_bytes(&data).unwrap_err();
+        assert!(err.contains("truncated PNG chunk") || err.contains("overflow"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_png_rejects_crc_mismatch() {
+        // Minimal IHDR chunk with wrong CRC.
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&1u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&1u32.to_be_bytes()); // height
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type RGB, etc.
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(&ihdr);
+        data.extend_from_slice(&0u32.to_be_bytes()); // bad CRC
+        let err = inspect_bytes(&data).unwrap_err();
+        assert!(err.contains("CRC mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_jpeg_rejects_soi_only() {
+        let err = inspect_bytes(&[0xFF, 0xD8]).unwrap_err();
+        assert!(err.contains("SOF") || err.contains("missing") || err.contains("corrupted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_jpeg_rejects_truncated_segment() {
+        // SOI + APP0 marker but truncated length/payload.
+        let data = [0xFF, 0xD8, 0xFF, 0xE0, 0x00];
+        let err = inspect_bytes(&data).unwrap_err();
+        assert!(err.contains("truncated") || err.contains("corrupted") || err.contains("segment"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inspect_psd_rejects_truncated_header() {
+        // Enough bytes to pass top-level header sniff, but too short for PSD header.
+        let mut data = b"8BPS".to_vec();
+        data.extend_from_slice(&[0u8; 22]); // total 26, passes sniff but PSD parser needs more
+        let err = inspect_bytes(&data).unwrap_err();
+        assert!(err.contains("truncated PSD") || err.contains("header") || err.contains("unsupported"), "unexpected error: {err}");
+    }
+}
