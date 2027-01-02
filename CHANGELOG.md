@@ -6,6 +6,10 @@ All notable changes to `creator-preflight` are documented in this file.
 
 ### Added
 - **`export-public --json` dimensions & byte savings (#24, #25)**: added `format`, `width`, `height`, and `bytes_saved` to `ExportResult` and the JSON verification report (preserving all existing keys and error contracts); documented the updated field list in `README.md`.
+- **In-memory Wasm metadata stripping (#31)**: extracted `strip_metadata_bytes` in `src/export.rs` (with `checked_add` guards for `wasm32`), added `strip_metadata_bytes_json` and `cpf_strip_bytes` / `cpf_output_ptr` / `cpf_output_len` exports in `src/wasm.rs` (clearing `LAST_OUTPUT` on error/null and across `cpf_inspect_bytes` calls), expanded CI/release Wasm smoke checks to all 8 symbols, and updated `docs/wasm-safari-guide.md`.
+- **CI security & harness guards (#29)**: added `pr-harness-guard.yml` and `secret-scan.yml` workflows.
+- **Renovate shared preset (#28)**: adopted `Seduce0068/workflows` Renovate preset.
+- **Export & parser regression tests (#26, #27, #30)**: added JPEG `format`/dimension/`bytes_saved` assertions and `image_inspect` malformed-input unit tests.
 
 ## [0.1.0] - 2026-12-31
 

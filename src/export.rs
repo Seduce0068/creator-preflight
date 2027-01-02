@@ -4,7 +4,7 @@ use crate::checks::json_escape;
 use crate::embargo::verify_embargo;
 use crate::image_inspect::{
     inspect_bytes, is_jpeg_metadata_marker, is_png_metadata_chunk, scan_jpeg_entropy_to_marker,
-    ImageFormat,
+    ImageFormat, ImageInfo,
 };
 use crate::okf::{ProjectManifest, RightsRecord};
 use crate::safety::{atomic_write_new, is_symlink, same_file_identity, sanitize_human_text};
@@ -12,6 +12,13 @@ use crate::sha256::sha256_bytes_hex;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+pub struct StripBytesResult {
+    /// Pre-strip image metadata (reflects original input size and findings).
+    pub info: ImageInfo,
+    pub bytes: Vec<u8>,
+    pub removed_chunks: usize,
+}
 
 pub struct ExportResult {
     pub output_path: PathBuf,
@@ -24,6 +31,28 @@ pub struct ExportResult {
     pub bytes_saved: usize,
     pub input_sha256: String,
     pub output_sha256: String,
+}
+
+/// Inspect and strip embedded metadata chunks/segments from PNG or JPEG bytes in memory.
+///
+/// Rejects raw PSD bytes because public exports must be flattened to PNG or JPEG first.
+pub fn strip_metadata_bytes(data: &[u8]) -> Result<StripBytesResult, String> {
+    let info = inspect_bytes(data)?;
+    let (bytes, removed_chunks) = match info.format {
+        ImageFormat::Png => strip_png_metadata(data)?,
+        ImageFormat::Jpeg => strip_jpeg_metadata(data)?,
+        ImageFormat::Psd => {
+            return Err(
+                "refusing to export raw PSD to public directory (convert to PNG/JPEG first)"
+                    .to_string(),
+            );
+        }
+    };
+    Ok(StripBytesResult {
+        info,
+        bytes,
+        removed_chunks,
+    })
 }
 
 pub fn export_public(
@@ -62,19 +91,10 @@ pub fn export_public(
             format!("failed to read input '{}': {e}", input.display()),
         )
     })?;
-    let info = inspect_bytes(&raw).map_err(|e| (1, e))?;
-
-    let (cleaned, removed_chunks) = match info.format {
-        ImageFormat::Png => strip_png_metadata(&raw).map_err(|e| (1, e))?,
-        ImageFormat::Jpeg => strip_jpeg_metadata(&raw).map_err(|e| (1, e))?,
-        ImageFormat::Psd => {
-            return Err((
-                1,
-                "refusing to export raw PSD to public directory (convert to PNG/JPEG first)"
-                    .to_string(),
-            ));
-        }
-    };
+    let stripped = strip_metadata_bytes(&raw).map_err(|e| (1, e))?;
+    let info = stripped.info;
+    let cleaned = stripped.bytes;
+    let removed_chunks = stripped.removed_chunks;
 
     fs::create_dir_all(out_dir).map_err(|e| {
         (
@@ -216,17 +236,20 @@ fn strip_png_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
         let total = 12usize
             .checked_add(len)
             .ok_or_else(|| "PNG chunk overflow".to_string())?;
-        if pos + total > data.len() {
+        let chunk_end = pos
+            .checked_add(total)
+            .ok_or_else(|| "PNG chunk overflow".to_string())?;
+        if chunk_end > data.len() {
             return Err("truncated PNG chunk during strip".to_string());
         }
 
         if is_png_metadata_chunk(chunk_type) {
             removed += 1;
         } else {
-            out.extend_from_slice(&data[pos..pos + total]);
+            out.extend_from_slice(&data[pos..chunk_end]);
         }
 
-        pos += total;
+        pos = chunk_end;
         if chunk_type == b"IEND" {
             if pos < data.len() {
                 removed += 1;
@@ -277,10 +300,12 @@ fn strip_jpeg_metadata(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
             return Err("truncated JPEG segment during strip".to_string());
         }
         let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > data.len() {
+        let seg_end = pos
+            .checked_add(seg_len)
+            .ok_or_else(|| "invalid JPEG segment length during strip".to_string())?;
+        if seg_len < 2 || seg_end > data.len() {
             return Err("invalid JPEG segment length during strip".to_string());
         }
-        let seg_end = pos + seg_len;
         let payload = &data[pos + 2..seg_end];
 
         if marker == 0xDA {
