@@ -3,6 +3,13 @@
 //! Enables iPadOS / iOS Safari (and any browser) to inspect and strip PNG / JPEG metadata
 //! 100% locally in memory with zero server uploads (NDA-safe).
 //!
+//! Strip scope:
+//! - PNG: strips `tEXt`, `iTXt`, `zTXt`, `eXIf`, `tIME`, and trailing bytes after `IEND`.
+//!   `iCCP` color profile chunks are intentionally preserved to avoid altering artwork colors.
+//! - JPEG: strips `APP1..=APP15` (including Exif/XMP/ICC `APP2`), `COM`, non-JFIF `APP0`,
+//!   embedded JFIF thumbnails, and trailing bytes after `EOI`.
+//! - PSD: rejected (convert to PNG or JPEG before public export/stripping).
+//!
 //! Scope note: this API inspects image headers, CRC/structure, and embedded metadata, and
 //! strips metadata chunks/segments from PNG/JPEG bytes only. It does not evaluate project
 //! `rights.okf.yaml`, embargo windows, or `deliverables` specs; the C-ABI return codes are
@@ -92,6 +99,14 @@ mod ffi {
         static LAST_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
+    fn set_error(msg: &'static [u8]) -> i32 {
+        LAST_RESULT.with(|r| {
+            *r.borrow_mut() = msg.to_vec();
+        });
+        LAST_OUTPUT.with(|o| o.borrow_mut().clear());
+        1
+    }
+
     /// Allocate `len` bytes with 1-byte alignment in Wasm linear memory.
     ///
     /// Returns null if `len == 0`, exceeds `isize::MAX`, or allocation fails.
@@ -126,22 +141,25 @@ mod ffi {
 
     /// Inspect `len` bytes starting at `ptr` and store the UTF-8 JSON report in `LAST_RESULT`.
     ///
-    /// Returns `0` when the image parses cleanly, or `1` on inspection error.
+    /// Always clears `LAST_OUTPUT` so cleaned bytes from a previous `cpf_strip_bytes` call can
+    /// never be read back as stale output after an inspection call. Returns `0` when the image
+    /// parses cleanly, or `1` on inspection error.
     ///
     /// # Safety
     /// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
     #[no_mangle]
     pub unsafe extern "C" fn cpf_inspect_bytes(ptr: *const u8, len: usize) -> i32 {
+        LAST_OUTPUT.with(|o| o.borrow_mut().clear());
         let slice = if len == 0 {
             &[]
+        } else if len > isize::MAX as usize {
+            return set_error(
+                b"{\"status\":\"error\",\"error\":\"input length exceeds isize::MAX\"}",
+            );
         } else if ptr.is_null() {
-            LAST_RESULT.with(|r| {
-                *r.borrow_mut() =
-                    b"{\"status\":\"error\",\"error\":\"null input pointer\"}".to_vec();
-            });
-            return 1;
+            return set_error(b"{\"status\":\"error\",\"error\":\"null input pointer\"}");
         } else {
-            // SAFETY: caller guarantees `ptr` is non-null and valid for `len` bytes.
+            // SAFETY: caller guarantees `ptr` is non-null and valid for `len` bytes (`<= isize::MAX`).
             std::slice::from_raw_parts(ptr, len)
         };
         let json = inspect_bytes_json(slice);
@@ -159,8 +177,8 @@ mod ffi {
     /// Strip metadata from `len` PNG/JPEG bytes starting at `ptr`.
     ///
     /// Stores the UTF-8 JSON verification report in `LAST_RESULT` and the cleaned image bytes in
-    /// `LAST_OUTPUT` (cleared on error so stale bytes cannot leak). Returns `0` on success or `1`
-    /// on error (including PSD or malformed inputs).
+    /// `LAST_OUTPUT` (cleared on error or null pointer so stale bytes cannot leak). Returns `0`
+    /// on success or `1` on error (including PSD or malformed inputs).
     ///
     /// # Safety
     /// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
@@ -168,15 +186,14 @@ mod ffi {
     pub unsafe extern "C" fn cpf_strip_bytes(ptr: *const u8, len: usize) -> i32 {
         let slice = if len == 0 {
             &[]
+        } else if len > isize::MAX as usize {
+            return set_error(
+                b"{\"status\":\"error\",\"error\":\"input length exceeds isize::MAX\"}",
+            );
         } else if ptr.is_null() {
-            LAST_RESULT.with(|r| {
-                *r.borrow_mut() =
-                    b"{\"status\":\"error\",\"error\":\"null input pointer\"}".to_vec();
-            });
-            LAST_OUTPUT.with(|o| o.borrow_mut().clear());
-            return 1;
+            return set_error(b"{\"status\":\"error\",\"error\":\"null input pointer\"}");
         } else {
-            // SAFETY: caller guarantees `ptr` is non-null and valid for `len` bytes.
+            // SAFETY: caller guarantees `ptr` is non-null and valid for `len` bytes (`<= isize::MAX`).
             std::slice::from_raw_parts(ptr, len)
         };
         let (json, output) = strip_metadata_bytes_json(slice);
@@ -193,7 +210,7 @@ mod ffi {
     /// Pointer to the UTF-8 JSON bytes from the most recent `cpf_inspect_bytes` or `cpf_strip_bytes` call.
     ///
     /// Contract:
-    /// - Copy bytes before calling `cpf_inspect_bytes` / `cpf_strip_bytes` again.
+    /// - Copy bytes before calling `cpf_inspect_bytes` or `cpf_strip_bytes` again.
     /// - Do **not** pass this pointer to `cpf_dealloc`.
     /// - When `cpf_result_len()` is `0`, this may return a non-null dangling pointer (`0x1`).
     #[no_mangle]
@@ -210,7 +227,7 @@ mod ffi {
     /// Pointer to the cleaned PNG/JPEG bytes from the most recent successful `cpf_strip_bytes` call.
     ///
     /// Contract:
-    /// - Copy bytes before calling `cpf_strip_bytes` again (the next call replaces/clears the buffer).
+    /// - Copy bytes before calling `cpf_inspect_bytes` or `cpf_strip_bytes` again (both clear/replace the buffer).
     /// - Do **not** pass this pointer to `cpf_dealloc`.
     /// - When `cpf_output_len()` is `0`, this may return a non-null dangling pointer (`0x1`).
     #[no_mangle]
@@ -229,6 +246,7 @@ mod ffi {
 mod tests {
     use super::*;
     use crate::image_inspect::crc32_ieee;
+    use crate::sha256::sha256_bytes_hex;
 
     fn png_chunk(chunk_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -307,21 +325,48 @@ mod tests {
     }
 
     #[test]
-    fn strip_metadata_bytes_json_strips_png_text_chunk() {
+    fn strip_metadata_bytes_json_strips_png_text_chunk_and_is_idempotent() {
         let png = minimal_png(&[(b"tEXt", b"Author\0secret-studio")]);
         let (json, output) = strip_metadata_bytes_json(&png);
         let cleaned = output.expect("expected cleaned PNG bytes");
 
+        let expected_saved = png.len() - cleaned.len();
+        let expected_in_sha = sha256_bytes_hex(&png);
+        let expected_out_sha = sha256_bytes_hex(&cleaned);
+
         assert!(json.starts_with("{\"status\":\"ok\""), "got: {json}");
         assert!(json.contains("\"format\":\"png\""));
         assert!(json.contains("\"removed_chunks\":1"), "got: {json}");
-        assert!(cleaned.len() < png.len());
+        assert!(
+            json.contains(&format!("\"bytes_saved\":{expected_saved}")),
+            "got: {json}"
+        );
+        assert!(
+            json.contains(&format!("\"input_sha256\":\"{expected_in_sha}\"")),
+            "got: {json}"
+        );
+        assert!(
+            json.contains(&format!("\"output_sha256\":\"{expected_out_sha}\"")),
+            "got: {json}"
+        );
 
         let reinspect = inspect_bytes_json(&cleaned);
         assert!(
             reinspect.contains("\"metadata_findings\":[]"),
             "got: {reinspect}"
         );
+
+        let (second_json, second_output) = strip_metadata_bytes_json(&cleaned);
+        let second_cleaned = second_output.expect("idempotent strip should succeed");
+        assert!(
+            second_json.contains("\"removed_chunks\":0"),
+            "got: {second_json}"
+        );
+        assert!(
+            second_json.contains("\"bytes_saved\":0"),
+            "got: {second_json}"
+        );
+        assert_eq!(second_cleaned, cleaned);
     }
 
     #[test]
@@ -335,26 +380,37 @@ mod tests {
         assert!(json.contains("\"width_px\":32"));
         assert!(json.contains("\"height_px\":24"));
         assert!(json.contains("\"removed_chunks\":1"), "got: {json}");
-        assert!(cleaned.len() < jpg.len());
+        assert!(
+            json.contains(&format!("\"bytes_saved\":{}", jpg.len() - cleaned.len())),
+            "got: {json}"
+        );
         assert!(!cleaned.windows(10).any(|w| w == b"GPS-SECRET"));
     }
 
     #[test]
-    fn strip_metadata_bytes_json_rejects_psd_and_invalid_bytes() {
-        let mut psd = Vec::new();
+    fn strip_metadata_bytes_json_rejects_valid_psd_and_invalid_bytes() {
+        // Minimal valid 34-byte PSD (26-byte header + 0 color mode data + 0 image resources)
+        // so `inspect_psd` succeeds and `strip_metadata_bytes` hits the `ImageFormat::Psd` refusal arm.
+        let mut psd = Vec::with_capacity(34);
         psd.extend_from_slice(b"8BPS");
-        psd.extend_from_slice(&1u16.to_be_bytes());
-        psd.extend_from_slice(&[0u8; 6]);
-        psd.extend_from_slice(&4u16.to_be_bytes());
-        psd.extend_from_slice(&64u32.to_be_bytes());
-        psd.extend_from_slice(&64u32.to_be_bytes());
-        psd.extend_from_slice(&8u16.to_be_bytes());
-        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&1u16.to_be_bytes()); // version
+        psd.extend_from_slice(&[0u8; 6]); // reserved
+        psd.extend_from_slice(&4u16.to_be_bytes()); // channels
+        psd.extend_from_slice(&64u32.to_be_bytes()); // height
+        psd.extend_from_slice(&64u32.to_be_bytes()); // width
+        psd.extend_from_slice(&8u16.to_be_bytes()); // depth
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data length
+        psd.extend_from_slice(&0u32.to_be_bytes()); // image resources length
+        assert_eq!(psd.len(), 34);
 
         let (psd_json, psd_out) = strip_metadata_bytes_json(&psd);
         assert!(psd_out.is_none());
         assert!(psd_json.starts_with("{\"status\":\"error\""));
-        assert!(psd_json.contains("PSD"), "got: {psd_json}");
+        assert!(
+            psd_json.contains("refusing to export raw PSD"),
+            "got: {psd_json}"
+        );
 
         let (err_json, err_out) = strip_metadata_bytes_json(b"not-an-image");
         assert!(err_out.is_none());

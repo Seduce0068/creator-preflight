@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub struct StripBytesResult {
+    /// Pre-strip image metadata (reflects original input size and findings).
     pub info: ImageInfo,
     pub bytes: Vec<u8>,
     pub removed_chunks: usize,

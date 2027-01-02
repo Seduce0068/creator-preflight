@@ -88,7 +88,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$OUT/"
           cp README.md LICENSE "$OUT/"
           if [ "${{ matrix.target }}" = "wasm32-unknown-unknown" ]; then
-            for sym in cpf_alloc cpf_dealloc cpf_inspect_bytes cpf_result_ptr cpf_result_len; do
+            for sym in cpf_alloc cpf_dealloc cpf_inspect_bytes cpf_strip_bytes cpf_result_ptr cpf_result_len cpf_output_ptr cpf_output_len; do
               grep -aqF "$sym" "$OUT/${{ matrix.bin }}" || {
                 echo "error: missing expected wasm export '$sym'" >&2
                 exit 1
